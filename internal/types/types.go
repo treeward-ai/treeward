@@ -39,16 +39,35 @@ func NormalizeRole(role string) (string, error) {
 	}
 }
 
+type ShieldHitStat struct {
+	Blocked       int64  `json:"blocked"`
+	LastBlockedAt string `json:"lastBlockedAt,omitempty"`
+	LastDetail    string `json:"lastDetail,omitempty"`
+}
+
+// CloneShieldHits returns a deep copy of a ShieldHits map (or nil when empty).
+func CloneShieldHits(src map[string]ShieldHitStat) map[string]ShieldHitStat {
+	if len(src) == 0 {
+		return nil
+	}
+	dst := make(map[string]ShieldHitStat, len(src))
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
+}
+
 type Node struct {
-	ID           string            `json:"id"`
-	Hostname     string            `json:"hostname"`
-	Arch         string            `json:"arch"`
-	Kernel       string            `json:"kernel"`
-	Labels       map[string]string `json:"labels"`
-	Loaded       []string          `json:"loaded"` // digests
-	LastSeen     time.Time         `json:"lastSeen"`
-	ClusterID    string            `json:"clusterId"`
-	AttestStatus string            `json:"attestStatus,omitempty"` // pass|fail|unknown
+	ID           string                   `json:"id"`
+	Hostname     string                   `json:"hostname"`
+	Arch         string                   `json:"arch"`
+	Kernel       string                   `json:"kernel"`
+	Labels       map[string]string        `json:"labels"`
+	Loaded       []string                 `json:"loaded"` // digests
+	ShieldHits   map[string]ShieldHitStat `json:"shieldHits,omitempty"`
+	LastSeen     time.Time                `json:"lastSeen"`
+	ClusterID    string                   `json:"clusterId"`
+	AttestStatus string                   `json:"attestStatus,omitempty"` // pass|fail|unknown
 }
 
 type Artifact struct {
@@ -164,9 +183,10 @@ type ApproveRequest struct {
 }
 
 type AgentReport struct {
-	Node   Node     `json:"node"`
-	Loaded []string `json:"loaded"`
-	Errors []string `json:"errors,omitempty"`
+	Node       Node                     `json:"node"`
+	Loaded     []string                 `json:"loaded"`
+	ShieldHits map[string]ShieldHitStat `json:"shieldHits,omitempty"`
+	Errors     []string                 `json:"errors,omitempty"`
 }
 
 type APIToken struct {

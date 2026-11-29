@@ -1,9 +1,11 @@
 package runtime
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1302,6 +1304,262 @@ exit 1
 		}
 		if nodesMixed[0].Labels["kubernetes.io/hostname"] != "lab-vm-1" {
 			t.Fatalf("kubernetes.io/hostname spoofed via JSON: %+v", nodesMixed[0].Labels)
+		}
+	})
+}
+
+func TestShirudoShieldHitsStatusAndTelemetryFiles(t *testing.T) {
+	t.Run("extracts object hit counters from shirudo status --json while preserving upatches_loaded", func(t *testing.T) {
+		bin, _ := writeFakeShirudo(t, `
+if [ "$1" = "status" ] && [ "$2" = "--json" ]; then
+  cat <<'JSON'
+{
+  "status": "ok",
+  "upatches_loaded": [
+    {
+      "name": "nginx-worker-noexec",
+      "location": "lsm/bprm_check_security",
+      "blocked": 7,
+      "last_blocked_at": "2026-11-29T01:02:03Z",
+      "last_detail": "blocked execve /bin/sh (comm=nginx)"
+    },
+    {
+      "name": "java-base64",
+      "location": "java",
+      "denied": 3,
+      "lastBlockedAt": "2026-11-29T01:05:00Z",
+      "lastDetail": "Rejected Base64 x64 tail-underflow candidate"
+    },
+    {
+      "name": "cve-2026-31431-af-alg-block",
+      "location": "lsm/socket_create",
+      "hits": 2
+    },
+    {
+      "name": "quiet-shield",
+      "location": "lsm/file_open",
+      "n_maps": 1
+    }
+  ],
+  "kernel": "6.8.0-shirudo",
+  "arch": "amd64",
+  "hostname": "lab-vm-1"
+}
+JSON
+  exit 0
+fi
+exit 1
+`)
+		stateDir := t.TempDir()
+		rt := NewShirudo(
+			WithShirudoBin(bin),
+			WithNodeID("lab-vm-1"),
+			WithStateDir(stateDir),
+			withFallbackHitsPath(filepath.Join(stateDir, "missing-fallback.json")),
+		)
+
+		nodes, err := rt.Inventory()
+		if err != nil {
+			t.Fatalf("Inventory() error: %v", err)
+		}
+		gotLoaded := nodes[0].Loaded
+		wantLoaded := []string{"nginx-worker-noexec", "java-base64", "cve-2026-31431-af-alg-block", "quiet-shield"}
+		if !reflect.DeepEqual(gotLoaded, wantLoaded) {
+			t.Fatalf("Loaded = %v, want %v", gotLoaded, wantLoaded)
+		}
+
+		wantHits := map[string]types.ShieldHitStat{
+			"nginx-worker-noexec": {
+				Blocked:       7,
+				LastBlockedAt: "2026-11-29T01:02:03Z",
+				LastDetail:    "blocked execve /bin/sh (comm=nginx)",
+			},
+			"java-base64": {
+				Blocked:       3,
+				LastBlockedAt: "2026-11-29T01:05:00Z",
+				LastDetail:    "Rejected Base64 x64 tail-underflow candidate",
+			},
+			"cve-2026-31431-af-alg-block": {
+				Blocked: 2,
+			},
+		}
+		if !reflect.DeepEqual(nodes[0].ShieldHits, wantHits) {
+			t.Fatalf("ShieldHits = %+v, want %+v", nodes[0].ShieldHits, wantHits)
+		}
+
+		// Mutating the returned map must not affect subsequent Inventory() calls.
+		nodes[0].ShieldHits["nginx-worker-noexec"] = types.ShieldHitStat{Blocked: 999}
+		nodes2, err := rt.Inventory()
+		if err != nil {
+			t.Fatalf("second Inventory() error: %v", err)
+		}
+		if nodes2[0].ShieldHits["nginx-worker-noexec"].Blocked != 7 {
+			t.Fatalf("Inventory() did not return a fresh ShieldHits copy: %+v", nodes2[0].ShieldHits)
+		}
+	})
+
+	plainBin, _ := writeFakeShirudo(t, `
+if [ "$1" = "status" ] && [ "$2" = "--json" ]; then
+  echo '{"status":"ok","upatches_loaded":["nginx-worker-noexec","java-base64"],"kernel":"6.8.0","arch":"amd64","hostname":"vm-1"}'
+  exit 0
+fi
+exit 1
+`)
+
+	t.Run("missing telemetry file is silently ignored", func(t *testing.T) {
+		dir := t.TempDir()
+		rt := NewShirudo(
+			WithShirudoBin(plainBin),
+			WithNodeID("vm-1"),
+			WithStateDir(dir),
+			withFallbackHitsPath(filepath.Join(dir, "nonexistent-run-hits.json")),
+		)
+		nodes, err := rt.Inventory()
+		if err != nil {
+			t.Fatalf("Inventory() error: %v", err)
+		}
+		if len(nodes[0].ShieldHits) != 0 {
+			t.Fatalf("expected nil/empty ShieldHits when file missing, got %+v", nodes[0].ShieldHits)
+		}
+	})
+
+	t.Run("parses JSON map, upatches wrapper, and fallback path", func(t *testing.T) {
+		stateDir := t.TempDir()
+		fallbackPath := filepath.Join(t.TempDir(), "run-hits.json")
+		if err := os.WriteFile(fallbackPath, []byte(`{
+			"upatches": {
+				"nginx-worker-noexec": 4,
+				"java-base64": {
+					"blocked": 9,
+					"lastBlockedAt": "2026-11-29T02:10:00Z",
+					"lastDetail": "Rejected Base64 x64 tail-underflow candidate"
+				}
+			}
+		}`), 0o644); err != nil {
+			t.Fatalf("write fallback hits: %v", err)
+		}
+
+		rt := NewShirudo(
+			WithShirudoBin(plainBin),
+			WithNodeID("vm-1"),
+			WithStateDir(stateDir),
+			withFallbackHitsPath(fallbackPath),
+		)
+		nodes, err := rt.Inventory()
+		if err != nil {
+			t.Fatalf("Inventory() error: %v", err)
+		}
+		want := map[string]types.ShieldHitStat{
+			"nginx-worker-noexec": {Blocked: 4},
+			"java-base64": {
+				Blocked:       9,
+				LastBlockedAt: "2026-11-29T02:10:00Z",
+				LastDetail:    "Rejected Base64 x64 tail-underflow candidate",
+			},
+		}
+		if !reflect.DeepEqual(nodes[0].ShieldHits, want) {
+			t.Fatalf("ShieldHits from fallback = %+v, want %+v", nodes[0].ShieldHits, want)
+		}
+
+		// Writing <stateDir>/shield_hits.json takes precedence over fallback.
+		stateHits := filepath.Join(stateDir, "shield_hits.json")
+		if err := os.WriteFile(stateHits, []byte(`{"nginx-worker-noexec": 12}`), 0o644); err != nil {
+			t.Fatalf("write stateDir shield_hits.json: %v", err)
+		}
+		nodes2, err := rt.Inventory()
+		if err != nil {
+			t.Fatalf("Inventory() with stateDir file error: %v", err)
+		}
+		if nodes2[0].ShieldHits["nginx-worker-noexec"].Blocked != 12 || len(nodes2[0].ShieldHits) != 1 {
+			t.Fatalf("expected stateDir shield_hits.json to win, got %+v", nodes2[0].ShieldHits)
+		}
+	})
+
+	t.Run("parses single-line and multi-line JSONL events via SHIRUDO_HITS_PATH and WithHitsPath", func(t *testing.T) {
+		jsonlPath := filepath.Join(t.TempDir(), "events.jsonl")
+		// Single line first
+		if err := os.WriteFile(jsonlPath, []byte(`{"upatch":"nginx-worker-noexec","blocked":1,"at":"2026-11-29T03:00:00Z","detail":"blocked execve /bin/sh (comm=nginx)"}`+"\n"), 0o644); err != nil {
+			t.Fatalf("write single-line jsonl: %v", err)
+		}
+		t.Setenv("SHIRUDO_HITS_PATH", jsonlPath)
+		rt := NewShirudo(WithShirudoBin(plainBin), WithNodeID("vm-1"))
+		nodes, err := rt.Inventory()
+		if err != nil {
+			t.Fatalf("Inventory() single-line jsonl error: %v", err)
+		}
+		if nodes[0].ShieldHits["nginx-worker-noexec"].Blocked != 1 {
+			t.Fatalf("single-line jsonl ShieldHits = %+v", nodes[0].ShieldHits)
+		}
+
+		// Append additional JSONL events
+		multi := strings.Join([]string{
+			`{"upatch":"nginx-worker-noexec","blocked":1,"at":"2026-11-29T03:00:00Z","detail":"blocked execve /bin/sh (comm=nginx)"}`,
+			`{"upatch":"nginx-worker-noexec","blocked":2,"at":"2026-11-29T03:01:10Z","detail":"blocked execve /usr/bin/curl (comm=nginx)"}`,
+			`{"upatch":"java-base64","at":"2026-11-29T03:02:00Z","detail":"Rejected Base64 x64 tail-underflow candidate"}`,
+			"",
+		}, "\n")
+		if err := os.WriteFile(jsonlPath, []byte(multi), 0o644); err != nil {
+			t.Fatalf("write multi-line jsonl: %v", err)
+		}
+		rtExplicit := NewShirudo(WithShirudoBin(plainBin), WithNodeID("vm-1"), WithHitsPath(jsonlPath))
+		nodes2, err := rtExplicit.Inventory()
+		if err != nil {
+			t.Fatalf("Inventory() multi-line jsonl error: %v", err)
+		}
+		want := map[string]types.ShieldHitStat{
+			"nginx-worker-noexec": {
+				Blocked:       3,
+				LastBlockedAt: "2026-11-29T03:01:10Z",
+				LastDetail:    "blocked execve /usr/bin/curl (comm=nginx)",
+			},
+			"java-base64": {
+				Blocked:       1,
+				LastBlockedAt: "2026-11-29T03:02:00Z",
+				LastDetail:    "Rejected Base64 x64 tail-underflow candidate",
+			},
+		}
+		if !reflect.DeepEqual(nodes2[0].ShieldHits, want) {
+			t.Fatalf("multi-line jsonl ShieldHits = %+v, want %+v", nodes2[0].ShieldHits, want)
+		}
+	})
+
+	t.Run("malformed and oversized telemetry files log once without failing Inventory", func(t *testing.T) {
+		badPath := filepath.Join(t.TempDir(), "corrupt.json")
+		if err := os.WriteFile(badPath, []byte(`{not valid json`), 0o644); err != nil {
+			t.Fatalf("write corrupt hits: %v", err)
+		}
+
+		var logBuf bytes.Buffer
+		origOut := log.Writer()
+		log.SetOutput(&logBuf)
+		defer log.SetOutput(origOut)
+
+		rt := NewShirudo(WithShirudoBin(plainBin), WithNodeID("vm-1"), WithHitsPath(badPath))
+		for i := 0; i < 3; i++ {
+			nodes, err := rt.Inventory()
+			if err != nil {
+				t.Fatalf("Inventory() call %d failed on malformed hits file: %v", i+1, err)
+			}
+			if len(nodes[0].ShieldHits) != 0 {
+				t.Fatalf("expected empty ShieldHits on malformed file, got %+v", nodes[0].ShieldHits)
+			}
+		}
+		if count := strings.Count(logBuf.String(), badPath); count != 1 {
+			t.Fatalf("expected malformed hits file to be logged once, got %d logs: %q", count, logBuf.String())
+		}
+
+		// Oversized (> 1 MiB) file must also be bounded and ignored without failing Inventory.
+		hugePath := filepath.Join(t.TempDir(), "huge.json")
+		if err := os.WriteFile(hugePath, bytes.Repeat([]byte("a"), maxHitsFileBytes+64), 0o644); err != nil {
+			t.Fatalf("write huge hits: %v", err)
+		}
+		rtHuge := NewShirudo(WithShirudoBin(plainBin), WithNodeID("vm-1"), WithHitsPath(hugePath))
+		nodesHuge, err := rtHuge.Inventory()
+		if err != nil {
+			t.Fatalf("Inventory() failed on oversized hits file: %v", err)
+		}
+		if len(nodesHuge[0].ShieldHits) != 0 {
+			t.Fatalf("expected empty ShieldHits on oversized file, got %+v", nodesHuge[0].ShieldHits)
 		}
 	})
 }

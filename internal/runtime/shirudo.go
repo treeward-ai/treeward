@@ -16,7 +16,9 @@ import (
 	goruntime "runtime"
 	"sort"
 	"strings"
+	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/treeward-ai/treeward/internal/types"
 )
@@ -36,12 +38,21 @@ const DefaultShirudoBin = "/usr/local/bin/shirudo-runtime"
 // DefaultShirudoStateDir is the default directory for persisting Treeward-owned upatch state.
 const DefaultShirudoStateDir = "/var/lib/treeward-agent"
 
+// DefaultShirudoFallbackHitsPath is checked when SHIRUDO_HITS_PATH is unset and
+// <stateDir>/shield_hits.json is absent.
+const DefaultShirudoFallbackHitsPath = "/run/shirudo/hits.json"
+
 const (
-	ownedStateFilename     = "owned.json"
-	upatchFileSuffix       = ".upatch"
-	unloadDirectiveSuffix  = ".unload.upatch"
-	defaultDownloadTimeout = 60 * time.Second
-	maxUpatchDownloadBytes = 16 << 20 // 16 MiB
+	ownedStateFilename        = "owned.json"
+	defaultShieldHitsFilename = "shield_hits.json"
+	upatchFileSuffix          = ".upatch"
+	unloadDirectiveSuffix     = ".unload.upatch"
+	defaultDownloadTimeout    = 60 * time.Second
+	maxUpatchDownloadBytes    = 16 << 20 // 16 MiB
+	maxHitsFileBytes          = 1 << 20  // 1 MiB
+	maxHitDetailRunes         = 240
+	maxHitCounterValue        = 1_000_000_000
+	maxTrackedHitUpatches     = 64
 )
 
 // UpatchSpec is a parsed desired upatch entry of the form "<name>@sha256:<64-hex>".
@@ -83,19 +94,22 @@ type ShirudoAssets struct {
 
 // ShirudoStatus represents the JSON output of `shirudo-runtime status --json`.
 type ShirudoStatus struct {
-	Status         string         `json:"status"`
-	UpatchesLoaded []string       `json:"upatches_loaded"`
-	TPM            any            `json:"tpm,omitempty"`
-	Assets         *ShirudoAssets `json:"assets,omitempty"`
-	Kernel         string         `json:"kernel,omitempty"`
-	Arch           string         `json:"arch,omitempty"`
-	Hostname       string         `json:"hostname,omitempty"`
+	Status         string                         `json:"status"`
+	UpatchesLoaded []string                       `json:"upatches_loaded"`
+	UpatchHits     map[string]types.ShieldHitStat `json:"upatch_hits,omitempty"`
+	TPM            any                            `json:"tpm,omitempty"`
+	Assets         *ShirudoAssets                 `json:"assets,omitempty"`
+	Kernel         string                         `json:"kernel,omitempty"`
+	Arch           string                         `json:"arch,omitempty"`
+	Hostname       string                         `json:"hostname,omitempty"`
 }
 
 func (s *ShirudoStatus) UnmarshalJSON(data []byte) error {
 	type rawStatus struct {
 		Status         string          `json:"status"`
 		UpatchesLoaded json.RawMessage `json:"upatches_loaded"`
+		ShieldHits     json.RawMessage `json:"shield_hits,omitempty"`
+		UpatchHits     json.RawMessage `json:"upatch_hits,omitempty"`
 		TPM            any             `json:"tpm,omitempty"`
 		Assets         *ShirudoAssets  `json:"assets,omitempty"`
 		Kernel         string          `json:"kernel,omitempty"`
@@ -113,25 +127,78 @@ func (s *ShirudoStatus) UnmarshalJSON(data []byte) error {
 	s.Arch = raw.Arch
 	s.Hostname = raw.Hostname
 	s.UpatchesLoaded = nil
+	s.UpatchHits = nil
+
+	hits := map[string]types.ShieldHitStat{}
+	for _, extra := range []json.RawMessage{raw.UpatchHits, raw.ShieldHits} {
+		if len(extra) == 0 || string(extra) == "null" {
+			continue
+		}
+		if parsed, err := parseShieldHitsBytes(extra); err == nil {
+			for k, v := range parsed {
+				hits[k] = mergeShieldHitStat(hits[k], v)
+			}
+		}
+	}
+
 	if len(raw.UpatchesLoaded) == 0 || string(raw.UpatchesLoaded) == "null" {
+		if len(hits) > 0 {
+			s.UpatchHits = hits
+		}
 		return nil
 	}
 	var names []string
 	if err := json.Unmarshal(raw.UpatchesLoaded, &names); err == nil {
 		s.UpatchesLoaded = names
+		if len(hits) > 0 {
+			s.UpatchHits = hits
+		}
 		return nil
 	}
 	var objs []struct {
-		Name string `json:"name"`
+		Name               string          `json:"name"`
+		Blocked            *int64          `json:"blocked,omitempty"`
+		Denied             *int64          `json:"denied,omitempty"`
+		Hits               *int64          `json:"hits,omitempty"`
+		Events             json.RawMessage `json:"events,omitempty"`
+		LastBlockedAt      string          `json:"lastBlockedAt,omitempty"`
+		LastBlockedAtSnake string          `json:"last_blocked_at,omitempty"`
+		LastDetail         string          `json:"lastDetail,omitempty"`
+		LastDetailSnake    string          `json:"last_detail,omitempty"`
 	}
 	if err := json.Unmarshal(raw.UpatchesLoaded, &objs); err != nil {
 		return err
 	}
 	s.UpatchesLoaded = make([]string, 0, len(objs))
 	for _, o := range objs {
-		if o.Name != "" {
-			s.UpatchesLoaded = append(s.UpatchesLoaded, o.Name)
+		if o.Name == "" {
+			continue
 		}
+		s.UpatchesLoaded = append(s.UpatchesLoaded, o.Name)
+		cleanName, ok := normalizeUpatchHitName(o.Name)
+		if !ok {
+			continue
+		}
+		count, hasCount := pickStatusHitCount(o.Blocked, o.Denied, o.Hits, o.Events)
+		lastAt := firstNonEmpty(o.LastBlockedAt, o.LastBlockedAtSnake)
+		lastDetail := sanitizeHitDetail(firstNonEmpty(o.LastDetail, o.LastDetailSnake))
+		if !hasCount && lastAt == "" && lastDetail == "" {
+			continue
+		}
+		if len(hits) >= maxTrackedHitUpatches {
+			if _, exists := hits[cleanName]; !exists {
+				continue
+			}
+		}
+		stat := types.ShieldHitStat{
+			Blocked:       clampHitCount(count),
+			LastBlockedAt: sanitizeHitTimestamp(lastAt),
+			LastDetail:    lastDetail,
+		}
+		hits[cleanName] = mergeShieldHitStat(hits[cleanName], stat)
+	}
+	if len(hits) > 0 {
+		s.UpatchHits = hits
 	}
 	return nil
 }
@@ -272,6 +339,21 @@ func WithEventlogPath(path string) ShirudoOption {
 	}
 }
 
+// WithHitsPath overrides the path to the local JSON/JSONL shield hit telemetry
+// file. When unset, ShirudoRuntime checks <stateDir>/shield_hits.json and falls
+// back to /run/shirudo/hits.json.
+func WithHitsPath(path string) ShirudoOption {
+	return func(s *ShirudoRuntime) {
+		s.hitsPath = strings.TrimSpace(path)
+	}
+}
+
+func withFallbackHitsPath(path string) ShirudoOption {
+	return func(s *ShirudoRuntime) {
+		s.fallbackHitsPath = strings.TrimSpace(path)
+	}
+}
+
 // ShirudoRuntime implements Runtime by shelling out to the shirudo-runtime CLI.
 //
 // Revert / unload convention: the operator builds a signed UNLOAD directive
@@ -284,21 +366,25 @@ func WithEventlogPath(path string) ShirudoOption {
 // as a JSON object mapping upatch name -> payload sha256.
 // Externally loaded upatches not present in owned.json are never unloaded.
 type ShirudoRuntime struct {
-	bin            string
-	nodeID         string
-	hostname       string
-	upatchDir      string
-	stateDir       string
-	eventlogPath   string
-	rollout        string
-	extraLabels    map[string]string
-	connectorURL   string
-	localToken     string
-	localTokenFile string
-	httpClient     *http.Client
-	ownedLoaded    bool
-	owned          map[string]string
-	loggedExternal map[string]bool
+	bin              string
+	nodeID           string
+	hostname         string
+	upatchDir        string
+	stateDir         string
+	eventlogPath     string
+	hitsPath         string
+	fallbackHitsPath string
+	rollout          string
+	extraLabels      map[string]string
+	connectorURL     string
+	localToken       string
+	localTokenFile   string
+	httpClient       *http.Client
+	ownedLoaded      bool
+	owned            map[string]string
+	loggedExternal   map[string]bool
+	hitsMu           sync.Mutex
+	loggedHitsErr    map[string]string
 }
 
 func noRedirect(*http.Request, []*http.Request) error {
@@ -448,20 +534,23 @@ func NewShirudo(opts ...ShirudoOption) *ShirudoRuntime {
 	}
 
 	s := &ShirudoRuntime{
-		bin:            env("SHIRUDO_RUNTIME_BIN", DefaultShirudoBin),
-		nodeID:         hostname,
-		hostname:       hostname,
-		upatchDir:      env("SHIRUDO_UPATCH_DIR", ""),
-		stateDir:       env("SHIRUDO_STATE_DIR", DefaultShirudoStateDir),
-		eventlogPath:   strings.TrimSpace(os.Getenv("SHIRUDO_EVENTLOG_PATH")),
-		rollout:        strings.TrimSpace(os.Getenv("TREEWARD_ROLLOUT")),
-		extraLabels:    extraLabels,
-		connectorURL:   strings.TrimRight(strings.TrimSpace(os.Getenv("TREEWARD_CONNECTOR_URL")), "/"),
-		localToken:     os.Getenv("TREEWARD_LOCAL_TOKEN"),
-		localTokenFile: strings.TrimSpace(os.Getenv("TREEWARD_AGENT_TOKEN_FILE")),
-		httpClient:     &http.Client{Timeout: defaultDownloadTimeout, CheckRedirect: noRedirect},
-		owned:          map[string]string{},
-		loggedExternal: map[string]bool{},
+		bin:              env("SHIRUDO_RUNTIME_BIN", DefaultShirudoBin),
+		nodeID:           hostname,
+		hostname:         hostname,
+		upatchDir:        env("SHIRUDO_UPATCH_DIR", ""),
+		stateDir:         env("SHIRUDO_STATE_DIR", DefaultShirudoStateDir),
+		eventlogPath:     strings.TrimSpace(os.Getenv("SHIRUDO_EVENTLOG_PATH")),
+		hitsPath:         strings.TrimSpace(os.Getenv("SHIRUDO_HITS_PATH")),
+		fallbackHitsPath: DefaultShirudoFallbackHitsPath,
+		rollout:          strings.TrimSpace(os.Getenv("TREEWARD_ROLLOUT")),
+		extraLabels:      extraLabels,
+		connectorURL:     strings.TrimRight(strings.TrimSpace(os.Getenv("TREEWARD_CONNECTOR_URL")), "/"),
+		localToken:       os.Getenv("TREEWARD_LOCAL_TOKEN"),
+		localTokenFile:   strings.TrimSpace(os.Getenv("TREEWARD_AGENT_TOKEN_FILE")),
+		httpClient:       &http.Client{Timeout: defaultDownloadTimeout, CheckRedirect: noRedirect},
+		owned:            map[string]string{},
+		loggedExternal:   map[string]bool{},
+		loggedHitsErr:    map[string]string{},
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -642,15 +731,17 @@ func (s *ShirudoRuntime) Inventory() ([]types.Node, error) {
 
 	loaded := make([]string, len(st.UpatchesLoaded))
 	copy(loaded, st.UpatchesLoaded)
+	shieldHits := s.collectShieldHits(st)
 
 	return []types.Node{
 		{
-			ID:       nodeID,
-			Hostname: hostname,
-			Arch:     arch,
-			Kernel:   kernel,
-			Labels:   labels,
-			Loaded:   loaded,
+			ID:         nodeID,
+			Hostname:   hostname,
+			Arch:       arch,
+			Kernel:     kernel,
+			Labels:     labels,
+			Loaded:     loaded,
+			ShieldHits: shieldHits,
 		},
 	}, nil
 }
@@ -1157,4 +1248,426 @@ func (s *ShirudoRuntime) detectTPMNvWriter(st ShirudoStatus) string {
 		}
 	}
 	return detectTPMNvWriterFromEventlog(eventlogPath, wantNVName, readBootID())
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if trimmed := strings.TrimSpace(v); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
+}
+
+func normalizeUpatchHitName(raw string) (string, bool) {
+	name := strings.TrimSpace(raw)
+	if idx := strings.Index(name, "@sha256:"); idx > 0 {
+		name = name[:idx]
+	}
+	if err := validateUpatchName(name); err != nil {
+		return "", false
+	}
+	return name, true
+}
+
+func clampHitCount(n int64) int64 {
+	if n < 0 {
+		return 0
+	}
+	if n > maxHitCounterValue {
+		return maxHitCounterValue
+	}
+	return n
+}
+
+func sanitizeHitDetail(raw string) string {
+	var b strings.Builder
+	for _, r := range strings.TrimSpace(raw) {
+		if r < 0x20 || r == 0x7f {
+			b.WriteByte(' ')
+		} else {
+			b.WriteRune(r)
+		}
+	}
+	s := strings.TrimSpace(b.String())
+	if utf8.RuneCountInString(s) <= maxHitDetailRunes {
+		return s
+	}
+	runes := []rune(s)
+	return string(runes[:maxHitDetailRunes])
+}
+
+func sanitizeHitTimestamp(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || len(s) > 64 {
+		return ""
+	}
+	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return t.UTC().Format(time.RFC3339)
+	}
+	if t, err := time.Parse(time.RFC3339, s); err == nil {
+		return t.UTC().Format(time.RFC3339)
+	}
+	return ""
+}
+
+func newerTimestamp(a, b string) string {
+	if a == "" {
+		return b
+	}
+	if b == "" {
+		return a
+	}
+	ta, errA := time.Parse(time.RFC3339Nano, a)
+	tb, errB := time.Parse(time.RFC3339Nano, b)
+	if errA == nil && errB == nil {
+		if tb.After(ta) || tb.Equal(ta) {
+			return b
+		}
+		return a
+	}
+	return b
+}
+
+func mergeShieldHitStat(prev, next types.ShieldHitStat) types.ShieldHitStat {
+	out := prev
+	if next.Blocked > out.Blocked {
+		out.Blocked = next.Blocked
+	}
+	if next.LastBlockedAt != "" {
+		if out.LastBlockedAt == "" {
+			out.LastBlockedAt = next.LastBlockedAt
+		} else {
+			prevAt := out.LastBlockedAt
+			out.LastBlockedAt = newerTimestamp(out.LastBlockedAt, next.LastBlockedAt)
+			if out.LastBlockedAt == next.LastBlockedAt && next.LastDetail != "" {
+				out.LastDetail = next.LastDetail
+			} else if out.LastBlockedAt != prevAt && next.LastDetail != "" {
+				out.LastDetail = next.LastDetail
+			}
+		}
+	}
+	if next.LastDetail != "" && (out.LastDetail == "" || next.Blocked >= prev.Blocked) {
+		out.LastDetail = next.LastDetail
+	}
+	return out
+}
+
+func pickStatusHitCount(blocked, denied, hits *int64, eventsRaw json.RawMessage) (int64, bool) {
+	for _, ptr := range []*int64{blocked, denied, hits} {
+		if ptr != nil && *ptr >= 0 {
+			return *ptr, true
+		}
+	}
+	if len(eventsRaw) > 0 && string(eventsRaw) != "null" {
+		var evCount int64
+		if err := json.Unmarshal(eventsRaw, &evCount); err == nil && evCount >= 0 {
+			return evCount, true
+		}
+		var evSlice []json.RawMessage
+		if err := json.Unmarshal(eventsRaw, &evSlice); err == nil {
+			return int64(len(evSlice)), true
+		}
+	}
+	return 0, false
+}
+
+type rawHitStatObject struct {
+	Blocked            *int64 `json:"blocked,omitempty"`
+	Denied             *int64 `json:"denied,omitempty"`
+	Hits               *int64 `json:"hits,omitempty"`
+	Count              *int64 `json:"count,omitempty"`
+	LastBlockedAt      string `json:"lastBlockedAt,omitempty"`
+	LastBlockedAtSnake string `json:"last_blocked_at,omitempty"`
+	At                 string `json:"at,omitempty"`
+	LastDetail         string `json:"lastDetail,omitempty"`
+	LastDetailSnake    string `json:"last_detail,omitempty"`
+	Detail             string `json:"detail,omitempty"`
+}
+
+type rawHitEventLine struct {
+	Upatch             string `json:"upatch,omitempty"`
+	Name               string `json:"name,omitempty"`
+	Shield             string `json:"shield,omitempty"`
+	Blocked            *int64 `json:"blocked,omitempty"`
+	Denied             *int64 `json:"denied,omitempty"`
+	Hits               *int64 `json:"hits,omitempty"`
+	Count              *int64 `json:"count,omitempty"`
+	Delta              *int64 `json:"delta,omitempty"`
+	At                 string `json:"at,omitempty"`
+	TS                 string `json:"ts,omitempty"`
+	Timestamp          string `json:"timestamp,omitempty"`
+	LastBlockedAt      string `json:"lastBlockedAt,omitempty"`
+	LastBlockedAtSnake string `json:"last_blocked_at,omitempty"`
+	Detail             string `json:"detail,omitempty"`
+	LastDetail         string `json:"lastDetail,omitempty"`
+	LastDetailSnake    string `json:"last_detail,omitempty"`
+	Message            string `json:"message,omitempty"`
+}
+
+func parseShieldHitMap(entries map[string]json.RawMessage) (map[string]types.ShieldHitStat, error) {
+	out := make(map[string]types.ShieldHitStat)
+	keys := make([]string, 0, len(entries))
+	for k := range entries {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, rawKey := range keys {
+		cleanName, ok := normalizeUpatchHitName(rawKey)
+		if !ok {
+			continue
+		}
+		if len(out) >= maxTrackedHitUpatches {
+			if _, exists := out[cleanName]; !exists {
+				continue
+			}
+		}
+		rawVal := bytes.TrimSpace(entries[rawKey])
+		if len(rawVal) == 0 || string(rawVal) == "null" {
+			continue
+		}
+		var n int64
+		if err := json.Unmarshal(rawVal, &n); err == nil {
+			if n < 0 {
+				return nil, fmt.Errorf("negative hit counter for %q", rawKey)
+			}
+			out[cleanName] = mergeShieldHitStat(out[cleanName], types.ShieldHitStat{
+				Blocked: clampHitCount(n),
+			})
+			continue
+		}
+		var obj rawHitStatObject
+		if err := json.Unmarshal(rawVal, &obj); err != nil {
+			return nil, fmt.Errorf("decode hit stat for %q: %w", rawKey, err)
+		}
+		var count int64
+		for _, ptr := range []*int64{obj.Blocked, obj.Denied, obj.Hits, obj.Count} {
+			if ptr != nil {
+				if *ptr < 0 {
+					return nil, fmt.Errorf("negative hit counter for %q", rawKey)
+				}
+				count = *ptr
+				break
+			}
+		}
+		lastAt := sanitizeHitTimestamp(firstNonEmpty(obj.LastBlockedAt, obj.LastBlockedAtSnake, obj.At))
+		lastDetail := sanitizeHitDetail(firstNonEmpty(obj.LastDetail, obj.LastDetailSnake, obj.Detail))
+		out[cleanName] = mergeShieldHitStat(out[cleanName], types.ShieldHitStat{
+			Blocked:       clampHitCount(count),
+			LastBlockedAt: lastAt,
+			LastDetail:    lastDetail,
+		})
+	}
+	return out, nil
+}
+
+func parseSingleHitEvent(data []byte) (string, types.ShieldHitStat, bool, error) {
+	var ev rawHitEventLine
+	if err := json.Unmarshal(data, &ev); err != nil {
+		return "", types.ShieldHitStat{}, false, err
+	}
+	rawName := firstNonEmpty(ev.Upatch, ev.Name, ev.Shield)
+	if rawName == "" {
+		return "", types.ShieldHitStat{}, false, nil
+	}
+	cleanName, ok := normalizeUpatchHitName(rawName)
+	if !ok {
+		return "", types.ShieldHitStat{}, false, fmt.Errorf("invalid upatch name %q in hit event", rawName)
+	}
+	count := int64(1)
+	for _, ptr := range []*int64{ev.Blocked, ev.Denied, ev.Hits, ev.Count, ev.Delta} {
+		if ptr != nil {
+			if *ptr < 0 {
+				return "", types.ShieldHitStat{}, false, fmt.Errorf("negative hit count in event for %q", cleanName)
+			}
+			count = *ptr
+			break
+		}
+	}
+	at := sanitizeHitTimestamp(firstNonEmpty(ev.At, ev.LastBlockedAt, ev.LastBlockedAtSnake, ev.TS, ev.Timestamp))
+	detail := sanitizeHitDetail(firstNonEmpty(ev.Detail, ev.LastDetail, ev.LastDetailSnake, ev.Message))
+	return cleanName, types.ShieldHitStat{
+		Blocked:       clampHitCount(count),
+		LastBlockedAt: at,
+		LastDetail:    detail,
+	}, true, nil
+}
+
+func parseShieldHitsJSONL(data []byte) (map[string]types.ShieldHitStat, error) {
+	out := make(map[string]types.ShieldHitStat)
+	var firstErr error
+	parsedLines := 0
+	for _, rawLine := range bytes.Split(data, []byte("\n")) {
+		line := bytes.TrimSpace(rawLine)
+		if len(line) == 0 {
+			continue
+		}
+		name, stat, isEvent, err := parseSingleHitEvent(line)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		if !isEvent {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("jsonl line missing upatch name")
+			}
+			continue
+		}
+		parsedLines++
+		if len(out) >= maxTrackedHitUpatches {
+			if _, exists := out[name]; !exists {
+				continue
+			}
+		}
+		cur := out[name]
+		cur.Blocked = clampHitCount(cur.Blocked + stat.Blocked)
+		if stat.LastBlockedAt != "" {
+			cur.LastBlockedAt = newerTimestamp(cur.LastBlockedAt, stat.LastBlockedAt)
+		}
+		if stat.LastDetail != "" {
+			cur.LastDetail = stat.LastDetail
+		}
+		out[name] = cur
+	}
+	if parsedLines == 0 && firstErr != nil {
+		return nil, firstErr
+	}
+	return out, firstErr
+}
+
+func parseShieldHitsBytes(data []byte) (map[string]types.ShieldHitStat, error) {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 {
+		return nil, nil
+	}
+
+	// Single JSON object: wrapper {"upatches": ...}, single event {"upatch": ...}, or direct map.
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &top); err == nil && top != nil {
+		for _, wrapKey := range []string{"upatches", "shieldHits", "shield_hits"} {
+			if rawWrap, ok := top[wrapKey]; ok {
+				var inner map[string]json.RawMessage
+				if err := json.Unmarshal(rawWrap, &inner); err != nil {
+					return nil, fmt.Errorf("decode %q wrapper: %w", wrapKey, err)
+				}
+				return parseShieldHitMap(inner)
+			}
+		}
+		if name, stat, isEvent, evErr := parseSingleHitEvent(trimmed); evErr == nil && isEvent {
+			// Distinguish an event line ({"upatch":"foo","blocked":1}) from a map keyed by "upatch"
+			// where the value would be a number/stat object rather than a string upatch identifier.
+			return map[string]types.ShieldHitStat{name: stat}, nil
+		} else if evErr != nil {
+			var probe struct {
+				Upatch json.RawMessage `json:"upatch"`
+				Name   json.RawMessage `json:"name"`
+				Shield json.RawMessage `json:"shield"`
+			}
+			if json.Unmarshal(trimmed, &probe) == nil {
+				for _, f := range []json.RawMessage{probe.Upatch, probe.Name, probe.Shield} {
+					var str string
+					if len(f) > 0 && json.Unmarshal(f, &str) == nil && str != "" {
+						return nil, evErr
+					}
+				}
+			}
+		}
+		return parseShieldHitMap(top)
+	}
+
+	// Multi-line JSONL event stream.
+	return parseShieldHitsJSONL(trimmed)
+}
+
+func (s *ShirudoRuntime) logHitsErrorOnce(path string, err error) {
+	if err == nil {
+		return
+	}
+	msg := err.Error()
+	s.hitsMu.Lock()
+	defer s.hitsMu.Unlock()
+	if s.loggedHitsErr == nil {
+		s.loggedHitsErr = map[string]string{}
+	}
+	if s.loggedHitsErr[path] == msg {
+		return
+	}
+	s.loggedHitsErr[path] = msg
+	log.Printf("shirudo: ignoring malformed shield hits file %q: %v", path, err)
+}
+
+func (s *ShirudoRuntime) clearHitsError(path string) {
+	s.hitsMu.Lock()
+	defer s.hitsMu.Unlock()
+	delete(s.loggedHitsErr, path)
+}
+
+func (s *ShirudoRuntime) shieldHitsCandidatePaths() []string {
+	if s.hitsPath != "" {
+		return []string{s.hitsPath}
+	}
+	candidates := make([]string, 0, 2)
+	if s.stateDir != "" {
+		candidates = append(candidates, filepath.Join(s.stateDir, defaultShieldHitsFilename))
+	}
+	if s.fallbackHitsPath != "" {
+		candidates = append(candidates, s.fallbackHitsPath)
+	}
+	return candidates
+}
+
+func (s *ShirudoRuntime) readShieldHitsFile() map[string]types.ShieldHitStat {
+	for _, path := range s.shieldHitsCandidatePaths() {
+		f, err := os.Open(path)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			s.logHitsErrorOnce(path, err)
+			return nil
+		}
+		data, readErr := io.ReadAll(io.LimitReader(f, maxHitsFileBytes+1))
+		_ = f.Close()
+		if readErr != nil {
+			s.logHitsErrorOnce(path, readErr)
+			return nil
+		}
+		if len(data) > maxHitsFileBytes {
+			s.logHitsErrorOnce(path, fmt.Errorf("exceeds %d byte limit", maxHitsFileBytes))
+			return nil
+		}
+		hits, parseErr := parseShieldHitsBytes(data)
+		if parseErr != nil {
+			s.logHitsErrorOnce(path, parseErr)
+			if len(hits) == 0 {
+				return nil
+			}
+			return hits
+		}
+		s.clearHitsError(path)
+		return hits
+	}
+	return nil
+}
+
+func (s *ShirudoRuntime) collectShieldHits(st ShirudoStatus) map[string]types.ShieldHitStat {
+	merged := types.CloneShieldHits(st.UpatchHits)
+	fileHits := s.readShieldHitsFile()
+	if len(fileHits) == 0 {
+		return merged
+	}
+	if merged == nil {
+		merged = make(map[string]types.ShieldHitStat, len(fileHits))
+	}
+	for name, stat := range fileHits {
+		if len(merged) >= maxTrackedHitUpatches {
+			if _, exists := merged[name]; !exists {
+				continue
+			}
+		}
+		merged[name] = mergeShieldHitStat(merged[name], stat)
+	}
+	return types.CloneShieldHits(merged)
 }

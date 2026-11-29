@@ -107,7 +107,13 @@ func main() {
 				}
 			}
 			n.Loaded = digests
-			rep := types.AgentReport{Node: n, Loaded: digests}
+			hits := types.CloneShieldHits(n.ShieldHits)
+			n.ShieldHits = hits
+			rep := types.AgentReport{
+				Node:       n,
+				Loaded:     digests,
+				ShieldHits: types.CloneShieldHits(hits),
+			}
 			if applyErrs != nil {
 				rep.Errors = applyErrs[n.ID]
 			}

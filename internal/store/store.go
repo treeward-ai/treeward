@@ -186,6 +186,11 @@ func (s *Store) processAgentReportsLocked(reports []types.AgentReport, clusterID
 		}
 		n := rep.Node
 		n.Loaded = rep.Loaded
+		if len(rep.ShieldHits) > 0 {
+			n.ShieldHits = types.CloneShieldHits(rep.ShieldHits)
+		} else {
+			n.ShieldHits = types.CloneShieldHits(n.ShieldHits)
+		}
 		nodes = append(nodes, n)
 		accepted = append(accepted, rep)
 	}
@@ -207,6 +212,9 @@ func (s *Store) upsertInventoryLocked(nodes []types.Node, clusterID string) {
 			if n.AttestStatus == "" {
 				n.AttestStatus = existing.AttestStatus
 			}
+			if len(n.ShieldHits) == 0 && len(existing.ShieldHits) > 0 {
+				n.ShieldHits = types.CloneShieldHits(existing.ShieldHits)
+			}
 		}
 		n.ClusterID = clusterID
 		n.LastSeen = now
@@ -216,6 +224,7 @@ func (s *Store) upsertInventoryLocked(nodes []types.Node, clusterID string) {
 		if n.Loaded == nil {
 			n.Loaded = []string{}
 		}
+		n.ShieldHits = types.CloneShieldHits(n.ShieldHits)
 		cp := n
 		s.Nodes[n.ID] = &cp
 	}
@@ -226,7 +235,11 @@ func (s *Store) ListNodes() []types.Node {
 	defer s.mu.RUnlock()
 	out := make([]types.Node, 0, len(s.Nodes))
 	for _, n := range s.Nodes {
-		out = append(out, *n)
+		cp := *n
+		cp.Labels = copyLabels(n.Labels)
+		cp.Loaded = append([]string{}, n.Loaded...)
+		cp.ShieldHits = types.CloneShieldHits(n.ShieldHits)
+		out = append(out, cp)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out

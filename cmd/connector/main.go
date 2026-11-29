@@ -61,10 +61,11 @@ var httpClient = &http.Client{
 // Agents POST inventory/status here; connector enrolls and phones home.
 
 type agentState struct {
-	Node     types.Node
-	Loaded   []string
-	Errors   []string
-	LastSeen time.Time
+	Node       types.Node
+	Loaded     []string
+	ShieldHits map[string]types.ShieldHitStat
+	Errors     []string
+	LastSeen   time.Time
 }
 
 type connectorState struct {
@@ -129,6 +130,24 @@ func (s *connectorState) pruneSubmittedLocked(now time.Time) {
 	}
 }
 
+func cloneStringMap(src map[string]string) map[string]string {
+	if src == nil {
+		return nil
+	}
+	dst := make(map[string]string, len(src))
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
+}
+
+func cloneStrings(src []string) []string {
+	if src == nil {
+		return nil
+	}
+	return append([]string{}, src...)
+}
+
 func (s *connectorState) recordReports(cid string, reports []types.AgentReport) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -139,12 +158,21 @@ func (s *connectorState) recordReports(cid string, reports []types.AgentReport) 
 			log.Printf("connector: tracked agents limit (%d) reached; ignoring report for node=%s", s.maxAgents, rep.Node.ID)
 			continue
 		}
-		rep.Node.ClusterID = cid
+		hits := rep.ShieldHits
+		if len(hits) == 0 {
+			hits = rep.Node.ShieldHits
+		}
+		nodeCopy := rep.Node
+		nodeCopy.ClusterID = cid
+		nodeCopy.Labels = cloneStringMap(rep.Node.Labels)
+		nodeCopy.Loaded = cloneStrings(rep.Node.Loaded)
+		nodeCopy.ShieldHits = types.CloneShieldHits(hits)
 		s.agents[rep.Node.ID] = &agentState{
-			Node:     rep.Node,
-			Loaded:   rep.Loaded,
-			Errors:   append([]string{}, rep.Errors...),
-			LastSeen: now,
+			Node:       nodeCopy,
+			Loaded:     cloneStrings(rep.Loaded),
+			ShieldHits: types.CloneShieldHits(hits),
+			Errors:     cloneStrings(rep.Errors),
+			LastSeen:   now,
 		}
 	}
 }
@@ -158,14 +186,23 @@ func (s *connectorState) snapshotForSync(cid string) ([]types.Node, []types.Agen
 	nodes := make([]types.Node, 0, len(s.agents))
 	reports := make([]types.AgentReport, 0, len(s.agents))
 	for _, a := range s.agents {
+		loaded := cloneStrings(a.Loaded)
 		n := a.Node
-		n.Loaded = a.Loaded
+		n.Labels = cloneStringMap(a.Node.Labels)
+		n.Loaded = loaded
+		n.ShieldHits = types.CloneShieldHits(a.ShieldHits)
 		n.ClusterID = cid
 		nodes = append(nodes, n)
+
+		repNode := n
+		repNode.Labels = cloneStringMap(n.Labels)
+		repNode.Loaded = cloneStrings(loaded)
+		repNode.ShieldHits = types.CloneShieldHits(a.ShieldHits)
 		reports = append(reports, types.AgentReport{
-			Node:   n,
-			Loaded: a.Loaded,
-			Errors: append([]string{}, a.Errors...),
+			Node:       repNode,
+			Loaded:     cloneStrings(loaded),
+			ShieldHits: types.CloneShieldHits(a.ShieldHits),
+			Errors:     cloneStrings(a.Errors),
 		})
 	}
 	return nodes, reports

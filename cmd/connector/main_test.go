@@ -2,10 +2,12 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -435,4 +437,99 @@ func TestConnectorListenAddrDefault(t *testing.T) {
 	if got := connectorListenAddr(); got != ":8090" {
 		t.Fatalf("override connectorListenAddr() = %q, want %q", got, ":8090")
 	}
+}
+
+func TestConnectorStatePreservesShieldHitsRaceFree(t *testing.T) {
+	st := newConnectorState()
+	callerHits := map[string]types.ShieldHitStat{
+		"nginx-worker-noexec": {
+			Blocked:       4,
+			LastBlockedAt: "2026-11-29T04:00:00Z",
+			LastDetail:    "blocked execve /bin/sh (comm=nginx)",
+		},
+	}
+	st.recordReports("cluster-a", []types.AgentReport{
+		{
+			Node: types.Node{
+				ID:         "node-1",
+				Hostname:   "node-1",
+				Labels:     map[string]string{"role": "web"},
+				Loaded:     []string{"nginx-worker-noexec"},
+				ShieldHits: callerHits,
+			},
+			Loaded:     []string{"nginx-worker-noexec"},
+			ShieldHits: callerHits,
+		},
+	})
+
+	// Mutating the caller's map after recordReports must not affect connectorState.
+	callerHits["nginx-worker-noexec"] = types.ShieldHitStat{Blocked: 999}
+	callerHits["injected"] = types.ShieldHitStat{Blocked: 1}
+
+	nodes, reports := st.snapshotForSync("cluster-a")
+	if len(nodes) != 1 || len(reports) != 1 {
+		t.Fatalf("unexpected snapshot lengths: nodes=%d reports=%d", len(nodes), len(reports))
+	}
+	want := map[string]types.ShieldHitStat{
+		"nginx-worker-noexec": {
+			Blocked:       4,
+			LastBlockedAt: "2026-11-29T04:00:00Z",
+			LastDetail:    "blocked execve /bin/sh (comm=nginx)",
+		},
+	}
+	if !reflect.DeepEqual(nodes[0].ShieldHits, want) {
+		t.Fatalf("snapshot node ShieldHits = %+v, want %+v", nodes[0].ShieldHits, want)
+	}
+	if !reflect.DeepEqual(reports[0].ShieldHits, want) || !reflect.DeepEqual(reports[0].Node.ShieldHits, want) {
+		t.Fatalf("snapshot report ShieldHits = %+v / %+v, want %+v", reports[0].ShieldHits, reports[0].Node.ShieldHits, want)
+	}
+
+	// Mutating snapshot maps must not corrupt stored state.
+	nodes[0].ShieldHits["nginx-worker-noexec"] = types.ShieldHitStat{Blocked: 777}
+	reports[0].ShieldHits["nginx-worker-noexec"] = types.ShieldHitStat{Blocked: 888}
+
+	nodes2, _ := st.snapshotForSync("cluster-a")
+	if nodes2[0].ShieldHits["nginx-worker-noexec"].Blocked != 4 {
+		t.Fatalf("stored ShieldHits mutated via snapshot: %+v", nodes2[0].ShieldHits)
+	}
+
+	// Stress concurrent recordReports + snapshotForSync + JSON marshaling under -race.
+	var wg sync.WaitGroup
+	for w := 0; w < 4; w++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := 0; i < 50; i++ {
+				h := map[string]types.ShieldHitStat{
+					"nginx-worker-noexec": {Blocked: int64(i + 1), LastDetail: "execve"},
+					"java-base64":         {Blocked: int64(worker + i)},
+				}
+				st.recordReports("cluster-a", []types.AgentReport{
+					{
+						Node:       types.Node{ID: fmt.Sprintf("node-%d", worker), Hostname: "vm", ShieldHits: h},
+						Loaded:     []string{"nginx-worker-noexec", "java-base64"},
+						ShieldHits: h,
+					},
+				})
+				h["mutated"] = types.ShieldHitStat{Blocked: 42}
+			}
+		}(w)
+	}
+	for r := 0; r < 4; r++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 50; i++ {
+				ns, reps := st.snapshotForSync("cluster-a")
+				_, _ = json.Marshal(ns)
+				_, _ = json.Marshal(reps)
+				for idx := range ns {
+					if ns[idx].ShieldHits != nil {
+						ns[idx].ShieldHits["reader-mutated"] = types.ShieldHitStat{Blocked: 1}
+					}
+				}
+			}
+		}()
+	}
+	wg.Wait()
 }
