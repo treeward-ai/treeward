@@ -45,7 +45,7 @@ for a in "$@"; do
   prev="$a"
 done
 printf '%s' "$ev" > "` + evidencePathFile + `"
-stat -c '%a' "$ev" > "` + modeFile + `"
+(stat -c '%a' "$ev" 2>/dev/null || stat -f '%Lp' "$ev") > "` + modeFile + `"
 cp "$ev" "` + evidenceCopyFile + `"
 echo '{"verdict":"ok","checks":[{"name":"quote","status":"ok"},{"name":"nonce","status":"ok"}]}'
 `

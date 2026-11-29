@@ -35,7 +35,9 @@ func (s *Store) CreateUpatchArtifactBy(a types.Artifact, upatch, unload []byte, 
 		actor = "api"
 	}
 	a.ID = id("art")
-	a.Type = "bpf"
+	if a.Type == "" {
+		a.Type = "bpf"
+	}
 	cp := a
 	s.Artifacts[a.ID] = &cp
 	s.Upatches[a.UpatchSHA256] = &upatchBlob{Upatch: upatch, Unload: unload}

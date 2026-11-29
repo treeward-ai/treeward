@@ -22,9 +22,12 @@ import (
 )
 
 var (
-	upatchNameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
-	hexNonceRe   = regexp.MustCompile(`^[0-9a-fA-F]{16,128}$`)
-	sha256HexRe  = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
+	upatchNameRe  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
+	hexNonceRe    = regexp.MustCompile(`^[0-9a-fA-F]{16,128}$`)
+	sha256HexRe   = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
+	labelNameRe   = regexp.MustCompile(`^[A-Za-z0-9]([-_.A-Za-z0-9]{0,61}[A-Za-z0-9])?$`)
+	labelValueRe  = regexp.MustCompile(`^[A-Za-z0-9]([-_.A-Za-z0-9]{0,61}[A-Za-z0-9])?$`)
+	labelPrefixRe = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`)
 )
 
 // DefaultShirudoBin is the default path to the shirudo-runtime CLI.
@@ -185,6 +188,51 @@ func WithRollout(rollout string) ShirudoOption {
 	}
 }
 
+// WithLabels merges validated extra node labels into those reported by Inventory.
+// Malformed entries and reserved/runtime-authoritative keys are logged once and skipped.
+func WithLabels(labels map[string]string) ShirudoOption {
+	return func(s *ShirudoRuntime) {
+		if s.extraLabels == nil {
+			s.extraLabels = map[string]string{}
+		}
+		if len(labels) == 0 {
+			return
+		}
+		keys := make([]string, 0, len(labels))
+		for k := range labels {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			v := labels[k]
+			if err := validateExtraLabel(k, v); err != nil {
+				log.Printf("shirudo: skipping label %q=%q in WithLabels: %v", k, v, err)
+				continue
+			}
+			s.extraLabels[k] = v
+		}
+	}
+}
+
+// WithRecipe sets (or clears when empty) the treeward.ai/recipe label reported by Inventory.
+func WithRecipe(recipe string) ShirudoOption {
+	return func(s *ShirudoRuntime) {
+		if s.extraLabels == nil {
+			s.extraLabels = map[string]string{}
+		}
+		trimmed := strings.TrimSpace(recipe)
+		if trimmed == "" {
+			delete(s.extraLabels, types.LabelRecipe)
+			return
+		}
+		if err := validateLabelValue(trimmed); err != nil {
+			log.Printf("shirudo: ignoring invalid recipe %q in WithRecipe: %v", recipe, err)
+			return
+		}
+		s.extraLabels[types.LabelRecipe] = trimmed
+	}
+}
+
 // WithConnectorURL sets the base URL used to download upatch payloads and unload directives.
 func WithConnectorURL(url string) ShirudoOption {
 	return func(s *ShirudoRuntime) {
@@ -243,6 +291,7 @@ type ShirudoRuntime struct {
 	stateDir       string
 	eventlogPath   string
 	rollout        string
+	extraLabels    map[string]string
 	connectorURL   string
 	localToken     string
 	localTokenFile string
@@ -256,15 +305,146 @@ func noRedirect(*http.Request, []*http.Request) error {
 	return http.ErrUseLastResponse
 }
 
+func validateLabelKey(key string) error {
+	if key == "" {
+		return fmt.Errorf("empty label key")
+	}
+	if strings.Count(key, "/") > 1 {
+		return fmt.Errorf("label key %q may contain at most one '/'", key)
+	}
+	name := key
+	if slash := strings.IndexByte(key, '/'); slash >= 0 {
+		prefix := key[:slash]
+		name = key[slash+1:]
+		if len(prefix) == 0 || len(prefix) > 253 || !labelPrefixRe.MatchString(prefix) {
+			return fmt.Errorf("invalid label key prefix %q", prefix)
+		}
+		for _, seg := range strings.Split(prefix, ".") {
+			if len(seg) > 63 {
+				return fmt.Errorf("label key prefix segment %q exceeds 63 chars", seg)
+			}
+		}
+	}
+	if !labelNameRe.MatchString(name) {
+		return fmt.Errorf("invalid label key name %q", name)
+	}
+	return nil
+}
+
+func validateLabelValue(val string) error {
+	if val == "" {
+		return fmt.Errorf("empty label value")
+	}
+	if !labelValueRe.MatchString(val) {
+		return fmt.Errorf("invalid label value %q", val)
+	}
+	return nil
+}
+
+func isReservedExtraLabelKey(key string) bool {
+	switch key {
+	case types.LabelTPMNvWriter, "treeward.ai/runtime", "shirudo.io/status":
+		return true
+	}
+	slash := strings.IndexByte(key, '/')
+	if slash < 0 {
+		return false
+	}
+	prefix := strings.ToLower(key[:slash])
+	for _, domain := range []string{"kubernetes.io", "k8s.io"} {
+		if prefix == domain || strings.HasSuffix(prefix, "."+domain) {
+			return true
+		}
+	}
+	return false
+}
+
+func validateExtraLabel(key, val string) error {
+	if err := validateLabelKey(key); err != nil {
+		return err
+	}
+	if isReservedExtraLabelKey(key) {
+		return fmt.Errorf("reserved or runtime-authoritative label key %q", key)
+	}
+	if err := validateLabelValue(val); err != nil {
+		return err
+	}
+	return nil
+}
+
+func parseExtraLabelsEnv(raw string) map[string]string {
+	out := map[string]string{}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return out
+	}
+	if strings.HasPrefix(trimmed, "{") {
+		var rawMap map[string]any
+		if err := json.Unmarshal([]byte(trimmed), &rawMap); err != nil {
+			log.Printf("shirudo: ignoring malformed TREEWARD_LABELS JSON: %v", err)
+			return out
+		}
+		keys := make([]string, 0, len(rawMap))
+		for k := range rawMap {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			rawVal := rawMap[k]
+			val, ok := rawVal.(string)
+			if !ok {
+				log.Printf("shirudo: skipping label %q in TREEWARD_LABELS: value must be a string", k)
+				continue
+			}
+			if err := validateExtraLabel(k, val); err != nil {
+				log.Printf("shirudo: skipping label %q=%q in TREEWARD_LABELS: %v", k, val, err)
+				continue
+			}
+			out[k] = val
+		}
+		return out
+	}
+
+	for _, part := range strings.Split(trimmed, ",") {
+		entry := strings.TrimSpace(part)
+		if entry == "" {
+			log.Printf("shirudo: skipping empty label entry in TREEWARD_LABELS")
+			continue
+		}
+		eq := strings.IndexByte(entry, '=')
+		if eq <= 0 {
+			log.Printf("shirudo: skipping malformed label entry %q in TREEWARD_LABELS: expected key=value", entry)
+			continue
+		}
+		k := strings.TrimSpace(entry[:eq])
+		v := strings.TrimSpace(entry[eq+1:])
+		if err := validateExtraLabel(k, v); err != nil {
+			log.Printf("shirudo: skipping label %q=%q in TREEWARD_LABELS: %v", k, v, err)
+			continue
+		}
+		out[k] = v
+	}
+	return out
+}
+
 // NewShirudo constructs a ShirudoRuntime configured from environment variables
 // (SHIRUDO_RUNTIME_BIN, NODE_NAME/HOSTNAME, SHIRUDO_UPATCH_DIR, SHIRUDO_STATE_DIR,
-// SHIRUDO_EVENTLOG_PATH, TREEWARD_ROLLOUT, TREEWARD_CONNECTOR_URL, TREEWARD_LOCAL_TOKEN)
-// and optional overrides.
+// SHIRUDO_EVENTLOG_PATH, TREEWARD_ROLLOUT, TREEWARD_LABELS, TREEWARD_RECIPE,
+// TREEWARD_CONNECTOR_URL, TREEWARD_LOCAL_TOKEN) and optional overrides.
 func NewShirudo(opts ...ShirudoOption) *ShirudoRuntime {
 	host, _ := os.Hostname()
 	hostname := env("NODE_NAME", env("HOSTNAME", host))
 	if hostname == "" {
 		hostname = "shirudo-node"
+	}
+
+	extraLabels := parseExtraLabelsEnv(os.Getenv("TREEWARD_LABELS"))
+	if recipe := strings.TrimSpace(os.Getenv("TREEWARD_RECIPE")); recipe != "" {
+		if err := validateLabelValue(recipe); err != nil {
+			log.Printf("shirudo: ignoring invalid TREEWARD_RECIPE %q: %v", recipe, err)
+		} else {
+			extraLabels[types.LabelRecipe] = recipe
+		}
 	}
 
 	s := &ShirudoRuntime{
@@ -275,6 +455,7 @@ func NewShirudo(opts ...ShirudoOption) *ShirudoRuntime {
 		stateDir:       env("SHIRUDO_STATE_DIR", DefaultShirudoStateDir),
 		eventlogPath:   strings.TrimSpace(os.Getenv("SHIRUDO_EVENTLOG_PATH")),
 		rollout:        strings.TrimSpace(os.Getenv("TREEWARD_ROLLOUT")),
+		extraLabels:    extraLabels,
 		connectorURL:   strings.TrimRight(strings.TrimSpace(os.Getenv("TREEWARD_CONNECTOR_URL")), "/"),
 		localToken:     os.Getenv("TREEWARD_LOCAL_TOKEN"),
 		localTokenFile: strings.TrimSpace(os.Getenv("TREEWARD_AGENT_TOKEN_FILE")),
@@ -433,18 +614,30 @@ func (s *ShirudoRuntime) Inventory() ([]types.Node, error) {
 		kernel = readKernelRelease()
 	}
 
-	labels := map[string]string{
-		"kubernetes.io/hostname": hostname,
-		"treeward.ai/runtime":    "shirudo",
+	labels := make(map[string]string, len(s.extraLabels)+6)
+	for k, v := range s.extraLabels {
+		if isReservedExtraLabelKey(k) {
+			continue
+		}
+		labels[k] = v
 	}
+	labels["kubernetes.io/hostname"] = hostname
+	if arch != "" {
+		labels["kubernetes.io/arch"] = arch
+	}
+	labels["treeward.ai/runtime"] = "shirudo"
 	if st.Status != "" {
 		labels["shirudo.io/status"] = st.Status
+	} else {
+		delete(labels, "shirudo.io/status")
 	}
 	if s.rollout != "" {
 		labels[types.LabelRollout] = s.rollout
 	}
 	if nvWriter := s.detectTPMNvWriter(st); nvWriter != "" {
 		labels[types.LabelTPMNvWriter] = nvWriter
+	} else {
+		delete(labels, types.LabelTPMNvWriter)
 	}
 
 	loaded := make([]string, len(st.UpatchesLoaded))

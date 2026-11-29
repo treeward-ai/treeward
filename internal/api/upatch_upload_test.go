@@ -87,6 +87,15 @@ func TestUploadArtifactDerivesAgentDigest(t *testing.T) {
 	if strings.Contains(list.Body.String(), f.upatchB64) {
 		t.Fatalf("GET /v1/artifacts leaked upatch bytes")
 	}
+	// Java .upatch upload should also succeed and preserve type=java.
+	javaBody := uploadBody("java-base64", newUploadFixture(t))
+	javaBody["type"] = "java"
+	javaBody["upatchB64"] = base64.StdEncoding.EncodeToString([]byte("signed-java-upatch-bytes"))
+	if rec := doReq(t, srv, http.MethodPost, "/v1/artifacts", op.Token, javaBody); rec.Code != http.StatusCreated {
+		t.Fatalf("java upload: got %d (%s), want 201", rec.Code, rec.Body.String())
+	} else if got := decodeArtifact(t, rec); got.Type != "java" {
+		t.Fatalf("java artifact type = %q, want java", got.Type)
+	}
 }
 
 func TestUploadArtifactRejectsBadInput(t *testing.T) {
@@ -98,7 +107,7 @@ func TestUploadArtifactRejectsBadInput(t *testing.T) {
 	f := newUploadFixture(t)
 
 	cases := map[string]func(map[string]any){
-		"java type": func(b map[string]any) { b["type"] = "java" },
+		"unsupported type": func(b map[string]any) { b["type"] = "wasm" },
 		"missing unload": func(b map[string]any) {
 			delete(b, "upatchUnloadB64")
 		},

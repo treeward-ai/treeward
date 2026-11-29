@@ -10,6 +10,8 @@ const (
 	LabelRollout  = "treeward.ai/rollout"
 	RolloutCanary = "canary"
 
+	LabelRecipe = "treeward.ai/recipe"
+
 	LabelTPMNvWriter           = "treeward.ai/tpm-nv-writer"
 	TPMNvWriterRSA2048Fallback = "rsa2048-fallback"
 	TPMNvWriterRSA3072         = "rsa3072"

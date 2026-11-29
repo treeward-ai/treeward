@@ -309,11 +309,15 @@ func (s *Server) handleCreateArtifact(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, out)
 }
 
-// registerUpatchArtifact decodes and checks the signed bytes of a bpf artifact
-// and derives its digest from them.
+// registerUpatchArtifact decodes and checks the signed bytes of a bpf or java
+// upatch artifact and derives its digest from them.
 func registerUpatchArtifact(req createArtifactRequest) (types.Artifact, []byte, []byte, error) {
-	if req.Type != "" && req.Type != "bpf" {
-		return types.Artifact{}, nil, nil, fmt.Errorf("upatch bytes are only accepted for type bpf")
+	artType := req.Type
+	if artType == "" {
+		artType = "bpf"
+	}
+	if artType != "bpf" && artType != "java" {
+		return types.Artifact{}, nil, nil, fmt.Errorf("upatch bytes are only accepted for type bpf or java")
 	}
 	if req.UpatchB64 == "" || req.UpatchUnloadB64 == "" {
 		return types.Artifact{}, nil, nil, fmt.Errorf("upatchB64 and upatchUnloadB64 must both be set")
@@ -338,7 +342,7 @@ func registerUpatchArtifact(req createArtifactRequest) (types.Artifact, []byte, 
 		return types.Artifact{}, nil, nil, fmt.Errorf("digest must be omitted or equal to %s", digest)
 	}
 	a := req.Artifact
-	a.Type = "bpf"
+	a.Type = artType
 	a.Digest = digest
 	a.UpatchSHA256 = upSHA
 	a.UnloadSHA256 = hex.EncodeToString(unSum[:])

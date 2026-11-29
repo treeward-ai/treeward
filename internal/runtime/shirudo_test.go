@@ -1091,3 +1091,217 @@ func TestShirudoInventoryTPMNvWriterFromEventlog(t *testing.T) {
 		})
 	}
 }
+
+func TestShirudoInventoryExtraLabelsAndRecipe(t *testing.T) {
+	bin, _ := writeFakeShirudo(t, `
+if [ "$1" = "status" ] && [ "$2" = "--json" ]; then
+  echo '{"status":"ok","upatches_loaded":[],"hostname":"lab-vm-1","arch":"amd64"}'
+  exit 0
+fi
+exit 1
+`)
+
+	t.Run("comma-separated TREEWARD_LABELS", func(t *testing.T) {
+		t.Setenv("TREEWARD_LABELS", "treeward.ai/recipe=cve-2026-31431, app=af-alg-demo , env=lab")
+		t.Setenv("TREEWARD_RECIPE", "")
+		t.Setenv("TREEWARD_ROLLOUT", "")
+
+		rt := NewShirudo(WithShirudoBin(bin), WithNodeID("lab-vm-1"))
+		nodes, err := rt.Inventory()
+		if err != nil {
+			t.Fatalf("Inventory() error: %v", err)
+		}
+		lbl := nodes[0].Labels
+		if lbl[types.LabelRecipe] != "cve-2026-31431" || lbl["app"] != "af-alg-demo" || lbl["env"] != "lab" {
+			t.Fatalf("unexpected labels: %+v", lbl)
+		}
+		if lbl["kubernetes.io/hostname"] != "lab-vm-1" || lbl["kubernetes.io/arch"] != "amd64" || lbl["treeward.ai/runtime"] != "shirudo" {
+			t.Fatalf("missing authoritative labels: %+v", lbl)
+		}
+	})
+
+	t.Run("JSON TREEWARD_LABELS", func(t *testing.T) {
+		t.Setenv("TREEWARD_LABELS", `  {"app":"vuln-java","env":"prod","team.example.com/owner":"secops"}  `)
+		t.Setenv("TREEWARD_RECIPE", "")
+		t.Setenv("TREEWARD_ROLLOUT", "")
+
+		rt := NewShirudo(WithShirudoBin(bin), WithNodeID("lab-vm-1"))
+		nodes, err := rt.Inventory()
+		if err != nil {
+			t.Fatalf("Inventory() error: %v", err)
+		}
+		lbl := nodes[0].Labels
+		if lbl["app"] != "vuln-java" || lbl["env"] != "prod" || lbl["team.example.com/owner"] != "secops" {
+			t.Fatalf("unexpected JSON labels: %+v", lbl)
+		}
+	})
+
+	t.Run("TREEWARD_RECIPE sets treeward.ai/recipe and wins over TREEWARD_LABELS", func(t *testing.T) {
+		t.Setenv("TREEWARD_LABELS", "treeward.ai/recipe=from-labels,app=nginx")
+		t.Setenv("TREEWARD_RECIPE", "  cve-2026-123007  ")
+		t.Setenv("TREEWARD_ROLLOUT", "")
+
+		rt := NewShirudo(WithShirudoBin(bin), WithNodeID("lab-vm-1"))
+		nodes, err := rt.Inventory()
+		if err != nil {
+			t.Fatalf("Inventory() error: %v", err)
+		}
+		lbl := nodes[0].Labels
+		if got := lbl[types.LabelRecipe]; got != "cve-2026-123007" {
+			t.Fatalf("label %s = %q, want cve-2026-123007", types.LabelRecipe, got)
+		}
+		if got := lbl["app"]; got != "nginx" {
+			t.Fatalf("label app = %q, want nginx", got)
+		}
+	})
+
+	t.Run("WithLabels and WithRecipe options override env and isolate caller map mutations", func(t *testing.T) {
+		t.Setenv("TREEWARD_LABELS", "app=from-env,tier=backend")
+		t.Setenv("TREEWARD_RECIPE", "cve-2026-31431")
+		t.Setenv("TREEWARD_ROLLOUT", "")
+
+		callerMap := map[string]string{
+			"app":             "from-opt",
+			types.LabelRecipe: "cve-from-withlabels",
+		}
+		rt := NewShirudo(
+			WithShirudoBin(bin),
+			WithNodeID("lab-vm-1"),
+			WithLabels(callerMap),
+			WithRecipe("cve-2026-114938"),
+		)
+		// Mutate caller's input map after NewShirudo; runtime must not be affected.
+		callerMap["app"] = "mutated-caller"
+
+		nodes1, err := rt.Inventory()
+		if err != nil {
+			t.Fatalf("Inventory() #1 error: %v", err)
+		}
+		if nodes1[0].Labels["app"] != "from-opt" || nodes1[0].Labels["tier"] != "backend" {
+			t.Fatalf("unexpected merged labels: %+v", nodes1[0].Labels)
+		}
+		if nodes1[0].Labels[types.LabelRecipe] != "cve-2026-114938" {
+			t.Fatalf("label %s = %q, want cve-2026-114938", types.LabelRecipe, nodes1[0].Labels[types.LabelRecipe])
+		}
+
+		// Mutate returned Node.Labels map; subsequent Inventory() call must return fresh uncorrupted copy.
+		nodes1[0].Labels["app"] = "corrupted"
+		nodes1[0].Labels["kubernetes.io/hostname"] = "spoofed-host"
+		delete(nodes1[0].Labels, "tier")
+
+		nodes2, err := rt.Inventory()
+		if err != nil {
+			t.Fatalf("Inventory() #2 error: %v", err)
+		}
+		if nodes2[0].Labels["app"] != "from-opt" || nodes2[0].Labels["tier"] != "backend" || nodes2[0].Labels["kubernetes.io/hostname"] != "lab-vm-1" {
+			t.Fatalf("Inventory() #2 state was corrupted by caller mutation: %+v", nodes2[0].Labels)
+		}
+
+		// Explicit WithLabels after TREEWARD_RECIPE overrides treeward.ai/recipe too.
+		rtOverride := NewShirudo(
+			WithShirudoBin(bin),
+			WithNodeID("lab-vm-1"),
+			WithLabels(map[string]string{types.LabelRecipe: "cve-2026-99999"}),
+		)
+		nodesOverride, err := rtOverride.Inventory()
+		if err != nil {
+			t.Fatalf("Inventory() override error: %v", err)
+		}
+		if got := nodesOverride[0].Labels[types.LabelRecipe]; got != "cve-2026-99999" {
+			t.Fatalf("label %s = %q, want cve-2026-99999", types.LabelRecipe, got)
+		}
+	})
+
+	t.Run("malformed entries skipped and reserved or authoritative keys protected from spoofing", func(t *testing.T) {
+		t.Setenv("TREEWARD_LABELS", strings.Join([]string{
+			"good=valid-val",
+			"missing_equals",
+			"=empty-key",
+			"empty-val=",
+			"bad key=val",
+			"UPPER_PREFIX/name=val",
+			"a/b/c=val",
+			"key=-leading-dash",
+			"key=" + strings.Repeat("x", 64),
+			"kubernetes.io/hostname=spoofed-host",
+			"kubernetes.io/arch=arm64",
+			"node.kubernetes.io/instance-type=spoofed-type",
+			"k8s.io/cluster=spoofed",
+			"treeward.ai/tpm-nv-writer=rsa3072",
+			"treeward.ai/runtime=fake-runtime",
+			"shirudo.io/status=tampered",
+			"treeward.ai/rollout=canary",
+		}, ","))
+		t.Setenv("TREEWARD_RECIPE", "bad recipe with spaces!")
+		t.Setenv("TREEWARD_ROLLOUT", "prod")
+
+		rt := NewShirudo(
+			WithShirudoBin(bin),
+			WithNodeID("lab-vm-1"),
+			WithEventlogPath(filepath.Join(t.TempDir(), "nonexistent-eventlog")),
+		)
+		nodes, err := rt.Inventory()
+		if err != nil {
+			t.Fatalf("Inventory() error: %v", err)
+		}
+		lbl := nodes[0].Labels
+		if lbl["good"] != "valid-val" {
+			t.Fatalf("expected valid entry good=valid-val to survive, got %+v", lbl)
+		}
+		if lbl["kubernetes.io/hostname"] != "lab-vm-1" {
+			t.Fatalf("kubernetes.io/hostname spoofed: %q", lbl["kubernetes.io/hostname"])
+		}
+		if lbl["kubernetes.io/arch"] != "amd64" {
+			t.Fatalf("kubernetes.io/arch spoofed: %q", lbl["kubernetes.io/arch"])
+		}
+		if _, exists := lbl["node.kubernetes.io/instance-type"]; exists {
+			t.Fatalf("reserved prefix node.kubernetes.io/* should be blocked: %+v", lbl)
+		}
+		if _, exists := lbl["k8s.io/cluster"]; exists {
+			t.Fatalf("reserved prefix k8s.io/* should be blocked: %+v", lbl)
+		}
+		if _, exists := lbl[types.LabelTPMNvWriter]; exists {
+			t.Fatalf("%s must not be spoofable via TREEWARD_LABELS: %+v", types.LabelTPMNvWriter, lbl)
+		}
+		if lbl["treeward.ai/runtime"] != "shirudo" {
+			t.Fatalf("treeward.ai/runtime spoofed: %q", lbl["treeward.ai/runtime"])
+		}
+		if lbl["shirudo.io/status"] != "ok" {
+			t.Fatalf("shirudo.io/status spoofed: %q", lbl["shirudo.io/status"])
+		}
+		if lbl[types.LabelRollout] != "prod" {
+			t.Fatalf("treeward.ai/rollout = %q, want prod (must not be overwritten by TREEWARD_LABELS)", lbl[types.LabelRollout])
+		}
+		if _, exists := lbl[types.LabelRecipe]; exists {
+			t.Fatalf("invalid TREEWARD_RECIPE should have been skipped: %+v", lbl)
+		}
+	})
+
+	t.Run("malformed JSON and non-string JSON values do not crash agent", func(t *testing.T) {
+		t.Setenv("TREEWARD_LABELS", `{"broken":`)
+		rtBad := NewShirudo(WithShirudoBin(bin), WithNodeID("lab-vm-1"))
+		nodesBad, err := rtBad.Inventory()
+		if err != nil {
+			t.Fatalf("Inventory() with broken JSON failed: %v", err)
+		}
+		if nodesBad[0].Labels["treeward.ai/runtime"] != "shirudo" {
+			t.Fatalf("unexpected labels on broken JSON: %+v", nodesBad[0].Labels)
+		}
+
+		t.Setenv("TREEWARD_LABELS", `{"valid":"yes","num":42,"empty":"","kubernetes.io/hostname":"bad"}`)
+		rtMixed := NewShirudo(WithShirudoBin(bin), WithNodeID("lab-vm-1"))
+		nodesMixed, err := rtMixed.Inventory()
+		if err != nil {
+			t.Fatalf("Inventory() with mixed JSON failed: %v", err)
+		}
+		if nodesMixed[0].Labels["valid"] != "yes" {
+			t.Fatalf("expected valid=yes, got %+v", nodesMixed[0].Labels)
+		}
+		if _, exists := nodesMixed[0].Labels["num"]; exists {
+			t.Fatalf("non-string JSON label should be skipped: %+v", nodesMixed[0].Labels)
+		}
+		if nodesMixed[0].Labels["kubernetes.io/hostname"] != "lab-vm-1" {
+			t.Fatalf("kubernetes.io/hostname spoofed via JSON: %+v", nodesMixed[0].Labels)
+		}
+	})
+}
