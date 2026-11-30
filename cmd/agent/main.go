@@ -30,16 +30,43 @@ var httpClient = &http.Client{
 // runtime.Apply → report → poll attest → runtime.Attest → submit.
 // Backend selected via --runtime or TREEWARD_RUNTIME.
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "enroll" {
+		if err := runEnrollSubcommand(os.Args[2:], os.Stdin, os.Stdout, os.Stderr); err != nil {
+			log.Fatalf("enroll: %v", err)
+		}
+		return
+	}
+
 	runtimeFlag := flag.String("runtime", env("TREEWARD_RUNTIME", "stub"), "runtime backend (stub|mock|shirudo)")
+	apiFlag := flag.String("api", os.Getenv("TREEWARD_API_URL"), "direct control-plane API URL (bypasses local connector for standalone hosts/VMs)")
+	stateFileFlag := flag.String("state-file", os.Getenv("TREEWARD_CREDENTIAL_FILE"), "enrolled credential JSON file for direct control-plane mode")
 	flag.Parse()
+
+	kind := strings.TrimSpace(*runtimeFlag)
+	apiURL := strings.TrimRight(strings.TrimSpace(*apiFlag), "/")
+	stateFile := strings.TrimSpace(*stateFileFlag)
+	explicitConnector := strings.TrimSpace(os.Getenv("TREEWARD_CONNECTOR_URL"))
+
+	if apiURL != "" || (stateFile != "" && explicitConnector == "") {
+		runDirectAgent(kind, apiURL, stateFile)
+		return
+	}
 
 	connector := env("TREEWARD_CONNECTOR_URL", "http://treeward-connector:8090")
 	tokSrc := tokenSource{
 		file:  strings.TrimSpace(os.Getenv("TREEWARD_AGENT_TOKEN_FILE")),
 		fixed: os.Getenv("TREEWARD_LOCAL_TOKEN"),
 	}
-	kind := *runtimeFlag
-	treePubKey, verifyWarning, err := resolveTreeVerifyConfig(kind, os.Getenv("TREEWARD_VERIFY_TREE"), os.Getenv("TREEWARD_TREE_PUBKEY"))
+	rawPubKey := strings.TrimSpace(os.Getenv("TREEWARD_TREE_PUBKEY"))
+	rawPubSHA := strings.TrimSpace(os.Getenv("TREEWARD_TREE_PUBKEY_SHA256"))
+	if rawPubKey == "" && rawPubSHA != "" {
+		resolved, err := bootstrapPubKeyFromConnector(connector, tokSrc, rawPubSHA, 15)
+		if err != nil {
+			log.Fatalf("tree verify config: %v", err)
+		}
+		rawPubKey = resolved
+	}
+	treePubKey, verifyWarning, err := resolveTreeVerifyConfig(kind, os.Getenv("TREEWARD_VERIFY_TREE"), rawPubKey)
 	if err != nil {
 		log.Fatalf("tree verify config: %v", err)
 	}
@@ -99,7 +126,8 @@ func main() {
 		}
 
 		reports := make([]types.AgentReport, 0, len(nodes))
-		for _, n := range nodes {
+		for i := range nodes {
+			n := nodes[i]
 			digests := n.Loaded
 			if loaded != nil {
 				if d, ok := loaded[n.ID]; ok {
@@ -109,6 +137,7 @@ func main() {
 			n.Loaded = digests
 			hits := types.CloneShieldHits(n.ShieldHits)
 			n.ShieldHits = hits
+			nodes[i] = n
 			rep := types.AgentReport{
 				Node:       n,
 				Loaded:     digests,

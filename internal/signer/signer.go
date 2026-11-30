@@ -256,6 +256,57 @@ func ParsePublicKey(pubKey string) (Verifier, error) {
 	return ed25519Verifier{pub: pub}, nil
 }
 
+// PublicKeyFingerprintSHA256 returns the lowercase 64-hex SHA-256 fingerprint
+// of a public key. For PKIX PEM keys (e.g. Cloud KMS ECDSA P-256 or Ed25519),
+// it hashes the decoded SubjectPublicKeyInfo DER bytes so whitespace or \n
+// escaping never alters the fingerprint. For hex-encoded Ed25519 keys, it
+// hashes the raw 32-byte key.
+func PublicKeyFingerprintSHA256(pubKey string) (string, error) {
+	if _, err := ParsePublicKey(pubKey); err != nil {
+		return "", err
+	}
+	trimmed := strings.TrimSpace(pubKey)
+	if strings.Contains(trimmed, "-----BEGIN ") {
+		if !strings.Contains(trimmed, "\n") && strings.Contains(trimmed, `\n`) {
+			trimmed = strings.ReplaceAll(trimmed, `\n`, "\n")
+		}
+		block, _ := pem.Decode([]byte(trimmed))
+		if block == nil {
+			return "", fmt.Errorf("decode public key pem: invalid pem block")
+		}
+		sum := sha256.Sum256(block.Bytes)
+		return hex.EncodeToString(sum[:]), nil
+	}
+	raw, err := ParsePublicKeyHex(trimmed)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+// NormalizeFingerprintSHA256 validates and normalizes an expected SHA-256
+// public key fingerprint (accepting an optional "sha256:" prefix).
+func NormalizeFingerprintSHA256(fp string) (string, error) {
+	s := strings.ToLower(strings.TrimSpace(fp))
+	s = strings.TrimPrefix(s, "sha256:")
+	if len(s) != 64 {
+		return "", fmt.Errorf("invalid pubkey sha256 %q: expected 64 hex chars", fp)
+	}
+	if _, err := hex.DecodeString(s); err != nil {
+		return "", fmt.Errorf("invalid pubkey sha256 %q: %w", fp, err)
+	}
+	return s, nil
+}
+
+// FormatEnvPublicKey formats a public key as a single-line string suitable for
+// systemd EnvironmentFile (/etc/treeward/agent.env), escaping newlines as \n.
+func FormatEnvPublicKey(pubKey string) string {
+	trimmed := strings.TrimSpace(pubKey)
+	trimmed = strings.ReplaceAll(trimmed, "\r\n", "\n")
+	return strings.ReplaceAll(trimmed, "\n", `\n`)
+}
+
 // VerifyTreeOp verifies the signature over a single TreeOp's canonical payload
 // using either a hex-encoded Ed25519 key or a PKIX PEM ECDSA P-256 key.
 func VerifyTreeOp(pubKey string, op types.TreeOp) error {

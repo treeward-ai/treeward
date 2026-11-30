@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	enrollpkg "github.com/treeward-ai/treeward/internal/enroll"
 	"github.com/treeward-ai/treeward/internal/types"
 )
 
@@ -281,9 +282,11 @@ func (s *connectorState) finishAttestSubmit(campID string, ok bool) {
 
 func main() {
 	apiURL := strings.TrimRight(env("TREEWARD_API_URL", "http://treeward-api:8080"), "/")
-	enrollToken := os.Getenv("TREEWARD_ENROLL_TOKEN")
-	if enrollToken == "" {
-		log.Fatal("TREEWARD_ENROLL_TOKEN is required")
+	enrollToken := strings.TrimSpace(os.Getenv("TREEWARD_ENROLL_TOKEN"))
+	pinnedConnectorToken := strings.TrimSpace(os.Getenv("TREEWARD_CONNECTOR_TOKEN"))
+	credFile := strings.TrimSpace(os.Getenv("TREEWARD_CREDENTIAL_FILE"))
+	if enrollToken == "" && pinnedConnectorToken == "" && credFile == "" {
+		log.Fatal("TREEWARD_ENROLL_TOKEN (or TREEWARD_CONNECTOR_TOKEN / TREEWARD_CREDENTIAL_FILE) is required")
 	}
 	cluster := env("TREEWARD_CLUSTER", "kind-treeward")
 	listen := connectorListenAddr()
@@ -331,7 +334,12 @@ func main() {
 	interval := 5 * time.Second
 
 	creds := newCredManager(apiURL, enrollToken, cluster, enroll)
-	if err := creds.enrollWithRetry(30); err != nil {
+	creds.enrollFullFn = func(u, tok, c string) (types.EnrollResponse, error) {
+		return enrollpkg.Enroll(httpClient, u, tok, c)
+	}
+	creds.credFile = credFile
+	creds.pinnedToken = pinnedConnectorToken
+	if err := creds.bootstrap(30); err != nil {
 		log.Fatalf("enroll failed: %v", err)
 	}
 	_, clusterID := creds.snapshot()
@@ -344,6 +352,7 @@ func main() {
 		t := time.NewTicker(interval)
 		defer t.Stop()
 		for range t.C {
+			creds.maybeRefresh()
 			tok, cid := creds.snapshot()
 			nodes, reports := state.snapshotForSync(cid)
 			if len(nodes) > 0 {
@@ -428,15 +437,21 @@ type credManager struct {
 	mu             sync.Mutex
 	apiURL         string
 	enrollToken    string
+	pinnedToken    string
+	credFile       string
 	cluster        string
 	token          string
 	clusterID      string
+	expiresAt      time.Time
 	tokenGen       uint64
 	lastAttempt    time.Time
 	backoff        time.Duration
+	refreshBackoff time.Time
 	enrollRejected bool
 	flight         *reenrollFlight
 	enrollFn       func(apiURL, enrollToken, cluster string) (string, string, error)
+	enrollFullFn   func(apiURL, enrollToken, cluster string) (types.EnrollResponse, error)
+	refreshFn      func(apiURL, currentToken string) (types.EnrollResponse, error)
 	nowFn          func() time.Time
 	sleepFn        func(time.Duration)
 }
@@ -447,8 +462,11 @@ func newCredManager(apiURL, enrollToken, cluster string, enrollFn func(string, s
 		enrollToken: enrollToken,
 		cluster:     cluster,
 		enrollFn:    enrollFn,
-		nowFn:       time.Now,
-		sleepFn:     time.Sleep,
+		refreshFn: func(u, tok string) (types.EnrollResponse, error) {
+			return enrollpkg.Refresh(httpClient, u, tok)
+		},
+		nowFn:   time.Now,
+		sleepFn: time.Sleep,
 	}
 }
 
@@ -458,17 +476,147 @@ func (c *credManager) snapshot() (string, string) {
 	return c.token, c.clusterID
 }
 
+func parseConnectorExpiry(raw string) time.Time {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return time.Time{}
+	}
+	if t, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+		return t
+	}
+	if t, err := time.Parse(time.RFC3339, raw); err == nil {
+		return t
+	}
+	return time.Time{}
+}
+
+func (c *credManager) saveDiskLocked() {
+	if c.credFile == "" || c.token == "" {
+		return
+	}
+	var exp string
+	if !c.expiresAt.IsZero() {
+		exp = c.expiresAt.UTC().Format(time.RFC3339)
+	}
+	snap := enrollpkg.PersistedCredentials{
+		APIURL:    c.apiURL,
+		ClusterID: c.clusterID,
+		Token:     c.token,
+		ExpiresAt: exp,
+		UpdatedAt: c.nowFn().UTC().Format(time.RFC3339),
+	}
+	path := c.credFile
+	go func() {
+		if err := enrollpkg.SaveCredentials(path, snap); err != nil {
+			log.Printf("connector: save credentials %q: %v", path, err)
+		}
+	}()
+}
+
+func (c *credManager) bootstrap(maxAttempts int) error {
+	now := c.nowFn()
+	if c.credFile != "" {
+		if disk, err := enrollpkg.LoadCredentials(c.credFile); err == nil {
+			exp := parseConnectorExpiry(disk.ExpiresAt)
+			if exp.IsZero() || exp.After(now) {
+				c.mu.Lock()
+				c.token = disk.Token
+				c.clusterID = disk.ClusterID
+				if c.clusterID == "" {
+					c.clusterID = c.cluster
+				}
+				c.expiresAt = exp
+				c.tokenGen++
+				c.mu.Unlock()
+				c.maybeRefresh()
+				return nil
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			log.Printf("connector: ignoring unreadable credential file %q: %v", c.credFile, err)
+		}
+	}
+	if c.pinnedToken != "" {
+		c.mu.Lock()
+		c.token = c.pinnedToken
+		c.clusterID = c.cluster
+		c.tokenGen++
+		c.mu.Unlock()
+		return nil
+	}
+	if c.enrollToken == "" {
+		return errors.New("no valid credentials in TREEWARD_CREDENTIAL_FILE and TREEWARD_ENROLL_TOKEN is empty")
+	}
+	return c.enrollWithRetry(maxAttempts)
+}
+
+func (c *credManager) callEnroll(apiURL, enrollToken, cluster string) (string, string, time.Time, error) {
+	if c.enrollFullFn != nil {
+		resp, err := c.enrollFullFn(apiURL, enrollToken, cluster)
+		if err != nil {
+			return "", "", time.Time{}, err
+		}
+		return resp.Token, resp.ClusterID, parseConnectorExpiry(resp.ExpiresAt), nil
+	}
+	tok, cid, err := c.enrollFn(apiURL, enrollToken, cluster)
+	return tok, cid, time.Time{}, err
+}
+
+func (c *credManager) maybeRefresh() {
+	c.mu.Lock()
+	now := c.nowFn()
+	if c.token == "" || c.expiresAt.IsZero() || c.flight != nil || now.Before(c.refreshBackoff) {
+		c.mu.Unlock()
+		return
+	}
+	rem := c.expiresAt.Sub(now)
+	if rem > 7*24*time.Hour || rem <= 0 {
+		c.mu.Unlock()
+		return
+	}
+	tok := c.token
+	apiURL := c.apiURL
+	refreshFn := c.refreshFn
+	c.mu.Unlock()
+	if refreshFn == nil {
+		return
+	}
+	resp, err := refreshFn(apiURL, tok)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err != nil {
+		if enrollpkg.IsNotFoundOrMethodNotAllowed(err) {
+			c.refreshBackoff = now.Add(24 * time.Hour)
+		} else {
+			c.refreshBackoff = now.Add(5 * time.Minute)
+		}
+		return
+	}
+	if strings.TrimSpace(resp.Token) != "" {
+		c.token = strings.TrimSpace(resp.Token)
+		if resp.ClusterID != "" {
+			c.clusterID = resp.ClusterID
+		}
+		if exp := parseConnectorExpiry(resp.ExpiresAt); !exp.IsZero() {
+			c.expiresAt = exp
+		}
+		c.tokenGen++
+		c.saveDiskLocked()
+	}
+}
+
 func (c *credManager) enrollWithRetry(maxAttempts int) error {
 	delay := time.Second
 	for i := 0; i < maxAttempts; i++ {
-		tok, cid, err := c.enrollFn(c.apiURL, c.enrollToken, c.cluster)
+		tok, cid, exp, err := c.callEnroll(c.apiURL, c.enrollToken, c.cluster)
 		if err == nil {
 			c.mu.Lock()
 			c.token = tok
 			c.clusterID = cid
+			c.expiresAt = exp
 			c.tokenGen++
 			c.backoff = 0
 			c.enrollRejected = false
+			c.saveDiskLocked()
 			c.mu.Unlock()
 			return nil
 		}
@@ -509,6 +657,11 @@ func (c *credManager) reenroll(failedToken string) error {
 		return flight.err
 	}
 
+	if c.enrollToken == "" {
+		c.mu.Unlock()
+		return errors.New("re-enroll unavailable: TREEWARD_ENROLL_TOKEN is empty")
+	}
+
 	if c.enrollRejected {
 		c.mu.Unlock()
 		return errors.New("re-enroll halted: enroll token rejected")
@@ -527,10 +680,9 @@ func (c *credManager) reenroll(failedToken string) error {
 	apiURL := c.apiURL
 	enrollToken := c.enrollToken
 	cluster := c.cluster
-	enrollFn := c.enrollFn
 	c.mu.Unlock()
 
-	tok, cid, err := enrollFn(apiURL, enrollToken, cluster)
+	tok, cid, exp, err := c.callEnroll(apiURL, enrollToken, cluster)
 
 	c.mu.Lock()
 	var retErr error
@@ -552,9 +704,11 @@ func (c *credManager) reenroll(failedToken string) error {
 	} else {
 		c.token = tok
 		c.clusterID = cid
+		c.expiresAt = exp
 		c.tokenGen++
 		c.backoff = 0
 		c.enrollRejected = false
+		c.saveDiskLocked()
 		log.Printf("re-enrolled connector cluster=%s", cid)
 	}
 	flight.err = retErr

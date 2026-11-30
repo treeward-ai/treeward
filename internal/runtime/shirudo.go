@@ -322,6 +322,14 @@ func WithLocalTokenFile(path string) ShirudoOption {
 	}
 }
 
+// WithTokenFunc sets a dynamic bearer token resolver invoked on each upatch
+// download (e.g. enrolled/rotated direct control-plane connector credentials).
+func WithTokenFunc(fn func() (string, error)) ShirudoOption {
+	return func(s *ShirudoRuntime) {
+		s.tokenFn = fn
+	}
+}
+
 // WithHTTPClient overrides the HTTP client used for upatch downloads.
 func WithHTTPClient(client *http.Client) ShirudoOption {
 	return func(s *ShirudoRuntime) {
@@ -379,6 +387,7 @@ type ShirudoRuntime struct {
 	connectorURL     string
 	localToken       string
 	localTokenFile   string
+	tokenFn          func() (string, error)
 	httpClient       *http.Client
 	ownedLoaded      bool
 	owned            map[string]string
@@ -906,7 +915,15 @@ func (s *ShirudoRuntime) downloadAndVerify(url, destPath, fallbackSHA string, pr
 	if err != nil {
 		return fmt.Errorf("download %s: %w", url, err)
 	}
-	if s.localTokenFile != "" {
+	if s.tokenFn != nil {
+		tok, err := s.tokenFn()
+		if err != nil {
+			return fmt.Errorf("download %s: resolve auth token: %w", url, err)
+		}
+		if tok = strings.TrimSpace(tok); tok != "" {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
+	} else if s.localTokenFile != "" {
 		tokBytes, err := os.ReadFile(s.localTokenFile)
 		if err != nil {
 			return fmt.Errorf("download %s: read agent token file %q: %w", url, s.localTokenFile, err)

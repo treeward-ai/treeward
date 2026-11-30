@@ -158,8 +158,9 @@ type AttestCampaign struct {
 
 // PendingAttest is what connectors/agents poll for.
 type PendingAttest struct {
-	ID    string `json:"id"`
-	Nonce string `json:"nonce"`
+	ID    string   `json:"id"`
+	Nonce string   `json:"nonce"`
+	Nodes []string `json:"nodes,omitempty"`
 }
 
 type EnrollRequest struct {
@@ -168,9 +169,13 @@ type EnrollRequest struct {
 }
 
 type EnrollResponse struct {
-	ConnectorID string `json:"connectorId"`
-	ClusterID   string `json:"clusterId"`
-	Token       string `json:"token"`
+	ConnectorID      string `json:"connectorId"`
+	ClusterID        string `json:"clusterId"`
+	Token            string `json:"token"`
+	ExpiresAt        string `json:"expiresAt,omitempty"`
+	TreePubKey       string `json:"treePubKey,omitempty"`
+	TreeKeyAlg       string `json:"treeKeyAlg,omitempty"`
+	TreePubKeySHA256 string `json:"treePubKeySha256,omitempty"`
 }
 
 type InventoryUpsert struct {
