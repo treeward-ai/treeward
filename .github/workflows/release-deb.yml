@@ -1,0 +1,71 @@
+name: Release treeward-agent (.deb)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Debian package version (defaults to short commit SHA)'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-deb:
+    name: Build treeward-agent .deb (amd64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+          check-latest: true
+          cache: true
+
+      - name: Determine package version
+        id: version
+        shell: bash
+        run: |
+          if [ -n "${{ inputs.version }}" ]; then
+            ver="${{ inputs.version }}"
+          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            ver="${GITHUB_REF#refs/tags/v}"
+          else
+            ver="0.0.0+${GITHUB_SHA::8}"
+          fi
+          echo "version=${ver#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Build .deb package
+        run: ./scripts/build-deb.sh "${{ steps.version.outputs.version }}"
+
+      - name: Inspect .deb package
+        run: |
+          dpkg-deb --info dist/treeward-agent_*.deb
+          dpkg-deb --contents dist/treeward-agent_*.deb
+
+      - name: Generate SHA256SUMS
+        working-directory: dist
+        run: sha256sum treeward-agent_*.deb > SHA256SUMS
+
+      - name: Upload .deb artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: treeward-agent-deb-amd64
+          path: |
+            dist/treeward-agent_*.deb
+            dist/SHA256SUMS
+
+      - name: Publish to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/treeward-agent_*.deb
+            dist/SHA256SUMS
