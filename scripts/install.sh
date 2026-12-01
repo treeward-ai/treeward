@@ -1,352 +1,252 @@
-#!/usr/bin/env bash
-# Treeward Linux host installer (served at https://get.treeward.ai)
-# Target: Ubuntu 24.04 (or Debian-family) amd64
-# "One kernel install. Zero reboots for every CVE after."
-set -euo pipefail
+#!/bin/sh
+# Treeward Shirudo host installer (https://get.treeward.ai)
+# Supports Ubuntu 24.04 LTS (noble) and Debian 12 (bookworm) on amd64.
+set -eu
 
-TREEWARD_RELEASE_BASE_URL="${TREEWARD_RELEASE_BASE_URL:-https://releases.treeward.ai}"
-TREEWARD_VERSION="${TREEWARD_VERSION:-latest}"
-WITH_KERNEL=1
-DRY_RUN=0
+TREEWARD_APT_URL="${TREEWARD_APT_URL:-https://get.treeward.ai/apt}"
+TREEWARD_GPG_URL="${TREEWARD_GPG_URL:-https://get.treeward.ai/gpg.key}"
+TREEWARD_DRY_RUN="${TREEWARD_DRY_RUN:-0}"
 
-usage() {
-  cat <<'EOF'
-Usage: install.sh [OPTIONS]
+# Path overrides (primarily for automated testing).
+OS_RELEASE_PATH="${TREEWARD_OS_RELEASE:-/etc/os-release}"
+TPM_DEVICE_PATH="${TREEWARD_TPM_DEVICE:-/dev/tpmrm0}"
+EFIVARS_DIR="${TREEWARD_EFIVARS_DIR:-/sys/firmware/efi/efivars}"
+SYSTEMD_RUN_DIR="${TREEWARD_SYSTEMD_RUN_DIR:-/run/systemd/system}"
+GRUB_DIR="${TREEWARD_GRUB_DIR:-/boot/grub}"
+GRUB_DEFAULT_FILE="${TREEWARD_GRUB_DEFAULT:-/etc/default/grub}"
+APT_KEYRING_PATH="${TREEWARD_APT_KEYRING:-/etc/apt/keyrings/treeward.gpg}"
+APT_LIST_PATH="${TREEWARD_APT_LIST:-/etc/apt/sources.list.d/treeward.list}"
 
-Install treeward-agent, treeward-connector, and (by default) the signed
-Shirudo kernel package on Ubuntu 24.04 / Debian-family amd64 hosts.
-
-Options:
-  --version <ver>     Release version to install (default: latest)
-  --base-url <url>    Release base URL (default: https://releases.treeward.ai)
-  --with-kernel       Install the signed Shirudo kernel .deb and configure GRUB (default)
-  --skip-kernel       Skip Shirudo kernel package and GRUB cmdline configuration
-  --dry-run           Print actions without modifying the host
-  -h, --help          Show this help message
-
-Environment:
-  TREEWARD_RELEASE_BASE_URL  Override release base URL
-  TREEWARD_VERSION           Override release version
-EOF
+log() {
+    printf '[treeward-install] %s\n' "$*"
 }
 
-log()  { printf '[treeward-install] %s\n' "$*"; }
-warn() { printf '[treeward-install] WARN: %s\n' "$*" >&2; }
-die()  { printf '[treeward-install] ERROR: %s\n' "$*" >&2; exit 1; }
-
-run_cmd() {
-  if [[ "$DRY_RUN" -eq 1 ]]; then
-    printf '[dry-run] %s\n' "$*"
-  else
-    "$@"
-  fi
+fail() {
+    printf '[treeward-install] ERROR: %s\n' "$*" >&2
+    exit 1
 }
 
-while [[ $# -gt 0 ]]; do
-  case "$1" in
-    --version)
-      [[ $# -ge 2 ]] || die "--version requires a value"
-      TREEWARD_VERSION="$2"
-      shift 2
-      ;;
-    --base-url)
-      [[ $# -ge 2 ]] || die "--base-url requires a value"
-      TREEWARD_RELEASE_BASE_URL="$2"
-      shift 2
-      ;;
-    --with-kernel)
-      WITH_KERNEL=1
-      shift
-      ;;
-    --skip-kernel)
-      WITH_KERNEL=0
-      shift
-      ;;
-    --dry-run)
-      DRY_RUN=1
-      shift
-      ;;
-    -h|--help)
-      usage
-      exit 0
-      ;;
-    *)
-      die "unknown option: $1 (use --help for usage)"
-      ;;
-  esac
-done
-
-TREEWARD_RELEASE_BASE_URL="${TREEWARD_RELEASE_BASE_URL%/}"
-
-check_privileges() {
-  if [[ "$(id -u)" -ne 0 ]]; then
-    if [[ "$DRY_RUN" -eq 1 ]]; then
-      warn "not running as root (continuing because --dry-run is set)"
-    else
-      die "must be run as root (try: curl -fsSL https://get.treeward.ai | sudo bash)"
+check_root() {
+    uid="$(id -u)"
+    if [ "$uid" -ne 0 ]; then
+        fail "This installer must be run as root (e.g. curl -fsSL https://get.treeward.ai | sudo sh)."
     fi
-  fi
 }
 
-check_os_and_arch() {
-  local arch
-  if command -v dpkg >/dev/null 2>&1; then
-    arch="$(dpkg --print-architecture)"
-  else
-    case "$(uname -m)" in
-      x86_64) arch="amd64" ;;
-      *)      arch="$(uname -m)" ;;
+OS_ID=""
+OS_VERSION_ID=""
+OS_CODENAME=""
+
+check_os() {
+    if [ ! -r "$OS_RELEASE_PATH" ]; then
+        fail "Cannot read $OS_RELEASE_PATH; unable to detect operating system."
+    fi
+
+    while IFS='=' read -r key val; do
+        # Strip surrounding double or single quotes.
+        val="${val#\"}"
+        val="${val%\"}"
+        val="${val#\'}"
+        val="${val%\'}"
+        case "$key" in
+            ID) OS_ID="$val" ;;
+            VERSION_ID) OS_VERSION_ID="$val" ;;
+            VERSION_CODENAME) OS_CODENAME="$val" ;;
+        esac
+    done < "$OS_RELEASE_PATH"
+
+    case "$OS_ID" in
+        ubuntu)
+            if [ "$OS_CODENAME" = "noble" ] || [ "$OS_VERSION_ID" = "24.04" ]; then
+                OS_CODENAME="noble"
+                return 0
+            fi
+            ;;
+        debian)
+            if [ "$OS_CODENAME" = "bookworm" ] || [ "$OS_VERSION_ID" = "12" ]; then
+                OS_CODENAME="bookworm"
+                return 0
+            fi
+            ;;
     esac
-  fi
 
-  if [[ "$arch" != "amd64" ]]; then
-    if [[ "$DRY_RUN" -eq 1 ]]; then
-      warn "unsupported architecture '$arch' (expected amd64; continuing in --dry-run)"
-    else
-      die "unsupported architecture '$arch' (only amd64 is supported)"
-    fi
-  fi
-
-  if [[ -r /etc/os-release ]]; then
-    # shellcheck disable=SC1091
-    . /etc/os-release
-    local os_id="${ID:-unknown}"
-    local os_ver="${VERSION_ID:-unknown}"
-    local os_like="${ID_LIKE:-}"
-    if [[ "$os_id" == "ubuntu" && "$os_ver" == "24.04" ]]; then
-      log "detected supported OS: Ubuntu 24.04 ($arch)"
-    elif [[ "$os_id" == "debian" || "$os_id" == "ubuntu" || "$os_like" == *debian* ]]; then
-      warn "detected Debian-family OS (${os_id} ${os_ver}); officially tested on Ubuntu 24.04 amd64"
-    else
-      if [[ "$DRY_RUN" -eq 1 ]]; then
-        warn "unsupported OS '${os_id} ${os_ver}' (expected Ubuntu 24.04 / Debian-family; continuing in --dry-run)"
-      else
-        die "unsupported OS '${os_id} ${os_ver}' (expected Ubuntu 24.04 or Debian-family)"
-      fi
-    fi
-  else
-    warn "/etc/os-release not found; unable to verify Linux distribution"
-  fi
+    fail "Unsupported OS: ${OS_ID:-unknown} ${OS_VERSION_ID:-unknown} (${OS_CODENAME:-unknown}). Supported platforms: Ubuntu 24.04 LTS (noble) and Debian 12 (bookworm)."
 }
 
-check_tpm() {
-  if [[ -c /dev/tpmrm0 ]]; then
-    log "TPM 2.0 resource manager detected (/dev/tpmrm0)"
-  else
-    warn "TPM 2.0 device (/dev/tpmrm0) not found — hardware TPM attestation will be unavailable until a TPM is attached"
-  fi
+check_arch() {
+    arch=""
+    if command -v dpkg >/dev/null 2>&1; then
+        arch="$(dpkg --print-architecture)"
+    else
+        case "$(uname -m)" in
+            x86_64) arch="amd64" ;;
+            aarch64|arm64) arch="arm64" ;;
+            *) arch="$(uname -m)" ;;
+        esac
+    fi
+
+    if [ "$arch" != "amd64" ]; then
+        fail "Unsupported architecture: ${arch}. Only amd64 is supported in v1."
+    fi
+}
+
+check_systemd() {
+    if [ ! -d "$SYSTEMD_RUN_DIR" ]; then
+        fail "systemd does not appear to be running (${SYSTEMD_RUN_DIR} not found). systemd is required."
+    fi
+}
+
+check_grub() {
+    if command -v update-grub >/dev/null 2>&1 \
+        || command -v grub-mkconfig >/dev/null 2>&1 \
+        || [ -d "$GRUB_DIR" ] \
+        || [ -f "$GRUB_DEFAULT_FILE" ]; then
+        return 0
+    fi
+    fail "GRUB bootloader was not detected. GRUB is required to boot linux-image-shirudo."
 }
 
 check_secure_boot() {
-  if command -v mokutil >/dev/null 2>&1; then
-    local sb_state
-    sb_state="$(mokutil --sb-state 2>/dev/null || true)"
-    if [[ "$sb_state" == *"SecureBoot enabled"* ]]; then
-      warn "Secure Boot is enabled — ensure the Shirudo kernel signing key (MOK) is enrolled before rebooting"
-    elif [[ -n "$sb_state" ]]; then
-      log "Secure Boot status: $sb_state"
+    sb_enabled=0
+
+    if command -v mokutil >/dev/null 2>&1; then
+        sb_out="$(mokutil --sb-state 2>/dev/null || true)"
+        case "$sb_out" in
+            *"SecureBoot enabled"*)
+                sb_enabled=1
+                ;;
+        esac
     fi
-  elif [[ -d /sys/firmware/efi/efivars ]]; then
-    log "UEFI firmware detected (install mokutil to inspect Secure Boot state)"
-  else
-    log "BIOS/legacy boot detected (Secure Boot not applicable)"
-  fi
+
+    if [ "$sb_enabled" -eq 0 ] && [ -d "$EFIVARS_DIR" ]; then
+        for sb_var in "$EFIVARS_DIR"/SecureBoot-*; do
+            if [ -r "$sb_var" ]; then
+                # EFI variables have a 4-byte attribute header followed by the value byte.
+                sb_byte="$(od -An -tx1 -j4 -N1 "$sb_var" 2>/dev/null | tr -d ' \n\r\t' || true)"
+                if [ "$sb_byte" = "01" ]; then
+                    sb_enabled=1
+                fi
+                break
+            fi
+        done
+    fi
+
+    if [ "$sb_enabled" -ne 0 ]; then
+        cat >&2 <<'EOF'
+[treeward-install] ERROR: UEFI Secure Boot is enabled.
+The Shirudo kernel (linux-image-shirudo) is not yet signed for Secure Boot in v1.
+Please disable Secure Boot before running this installer:
+  - Bare metal / VM: disable Secure Boot in UEFI/BIOS firmware settings.
+  - GCP Compute Engine: recreate or update the instance with --no-shielded-secure-boot.
+  - AWS EC2: use an instance/AMI without UEFI Secure Boot enabled.
+EOF
+        exit 1
+    fi
 }
 
-sha256_verify() {
-  local sums_file="$1"
-  local target_file="$2"
-  local base_name
-  base_name="$(basename "$target_file")"
-
-  local expected
-  expected="$(awk -v f="$base_name" '$2 == f || $2 == ("*" f) { print $1; exit }' "$sums_file")"
-  [[ -n "$expected" ]] || die "no SHA256SUMS entry found for $base_name"
-
-  local actual
-  if command -v sha256sum >/dev/null 2>&1; then
-    actual="$(sha256sum "$target_file" | awk '{print $1}')"
-  elif command -v shasum >/dev/null 2>&1; then
-    actual="$(shasum -a 256 "$target_file" | awk '{print $1}')"
-  else
-    die "neither sha256sum nor shasum is installed"
-  fi
-
-  if [[ "$actual" != "$expected" ]]; then
-    die "SHA-256 mismatch for $base_name (expected $expected, got $actual)"
-  fi
-  log "verified SHA-256 for $base_name"
+check_tpm2() {
+    if [ ! -e "$TPM_DEVICE_PATH" ]; then
+        cat >&2 <<'EOF'
+[treeward-install] ERROR: TPM 2.0 device (/dev/tpmrm0) not found.
+Treeward requires a hardware TPM 2.0 or cloud vTPM for host attestation (no unattested fallback).
+  - Bare metal: enable TPM 2.0 / fTPM / PTT in UEFI/BIOS.
+  - GCP Compute Engine: enable Shielded VM vTPM (--shielded-vtpm).
+  - AWS EC2: use NitroTPM-enabled instances.
+EOF
+        exit 1
+    fi
 }
 
-download_file() {
-  local url="$1"
-  local dest="$2"
-  if [[ "$DRY_RUN" -eq 1 ]]; then
-    printf '[dry-run] curl -fsSL %q -o %q\n' "$url" "$dest"
-    return 0
-  fi
-  curl -fsSL --retry 3 --retry-delay 2 "$url" -o "$dest"
+fetch_url() {
+    url="$1"
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL "$url"
+    elif command -v wget >/dev/null 2>&1; then
+        wget -qO- "$url"
+    else
+        fail "Neither curl nor wget is installed; cannot fetch ${url}."
+    fi
 }
 
-configure_grub_cmdline() {
-  local grub_file="/etc/default/grub"
-  local required_flags=(
-    "lsm=bpf"
-    "bpf.keyring_unsealed=1"
-    "dm_verity.keyring_unsealed=1"
-  )
+configure_apt_and_install() {
+    repo_line="deb [arch=amd64 signed-by=${APT_KEYRING_PATH}] ${TREEWARD_APT_URL} ${OS_CODENAME} main"
 
-  if [[ ! -f "$grub_file" ]]; then
-    warn "$grub_file not found; skipping GRUB cmdline configuration"
-    return 0
-  fi
+    if [ "$TREEWARD_DRY_RUN" = "1" ]; then
+        log "DRY RUN: skipping system modifications."
+        log "DRY RUN: would fetch GPG key from ${TREEWARD_GPG_URL} -> ${APT_KEYRING_PATH}"
+        log "DRY RUN: would write ${APT_LIST_PATH}: ${repo_line}"
+        log "DRY RUN: would run: apt-get update"
+        log "DRY RUN: would run: apt-get install -y linux-image-shirudo shirudo-runtime treeward-agent"
+        return 0
+    fi
 
-  local current_line=""
-  current_line="$(grep -E '^GRUB_CMDLINE_LINUX_DEFAULT=' "$grub_file" | tail -n1 || true)"
-  local current_val=""
-  if [[ -n "$current_line" ]]; then
-    current_val="${current_line#GRUB_CMDLINE_LINUX_DEFAULT=}"
-    current_val="${current_val%\"}"
-    current_val="${current_val#\"}"
-  fi
+    keyring_dir="$(dirname "$APT_KEYRING_PATH")"
+    install -d -m 0755 "$keyring_dir"
 
-  local updated_val="$current_val"
-  local flag
-  for flag in "${required_flags[@]}"; do
-    case " $updated_val " in
-      *" $flag "*) ;;
-      *) updated_val="${updated_val:+$updated_val }$flag" ;;
-    esac
-  done
+    log "Fetching Treeward APT signing key from ${TREEWARD_GPG_URL}..."
+    tmp_key="$(mktemp)"
+    trap 'rm -f "$tmp_key"' EXIT
+    fetch_url "$TREEWARD_GPG_URL" > "$tmp_key"
 
-  if [[ "$updated_val" == "$current_val" && -n "$current_line" ]]; then
-    log "GRUB_CMDLINE_LINUX_DEFAULT already contains required Shirudo kernel flags"
-    return 0
-  fi
+    if grep -q "BEGIN PGP PUBLIC KEY BLOCK" "$tmp_key"; then
+        if ! command -v gpg >/dev/null 2>&1; then
+            fail "gpg is required to dearmor the Treeward APT signing key."
+        fi
+        gpg --dearmor --yes -o "$APT_KEYRING_PATH" "$tmp_key"
+    else
+        cp "$tmp_key" "$APT_KEYRING_PATH"
+    fi
+    chmod 0644 "$APT_KEYRING_PATH"
+    rm -f "$tmp_key"
+    trap - EXIT
 
-  log "updating GRUB_CMDLINE_LINUX_DEFAULT in $grub_file"
-  if [[ "$DRY_RUN" -eq 1 ]]; then
-    printf '[dry-run] set GRUB_CMDLINE_LINUX_DEFAULT="%s" in %s\n' "$updated_val" "$grub_file"
-    printf '[dry-run] update-grub\n'
-    return 0
-  fi
+    log "Configuring Treeward APT repository (${APT_LIST_PATH})..."
+    printf '%s\n' "$repo_line" > "$APT_LIST_PATH"
+    chmod 0644 "$APT_LIST_PATH"
 
-  local tmp_grub
-  tmp_grub="$(mktemp)"
-  if [[ -n "$current_line" ]]; then
-    awk -v val="$updated_val" '
-      /^GRUB_CMDLINE_LINUX_DEFAULT=/ && !done {
-        print "GRUB_CMDLINE_LINUX_DEFAULT=\"" val "\""
-        done=1
-        next
-      }
-      { print }
-    ' "$grub_file" > "$tmp_grub"
-  else
-    cat "$grub_file" > "$tmp_grub"
-    printf 'GRUB_CMDLINE_LINUX_DEFAULT="%s"\n' "$updated_val" >> "$tmp_grub"
-  fi
-  chmod 0644 "$tmp_grub"
-  mv "$tmp_grub" "$grub_file"
+    log "Updating APT package index..."
+    DEBIAN_FRONTEND=noninteractive apt-get update
 
-  if command -v update-grub >/dev/null 2>&1; then
-    update-grub
-  elif command -v grub-mkconfig >/dev/null 2>&1; then
-    grub-mkconfig -o /boot/grub/grub.cfg
-  else
-    warn "neither update-grub nor grub-mkconfig found; regenerate GRUB config manually"
-  fi
+    log "Installing linux-image-shirudo, shirudo-runtime, and treeward-agent..."
+    DEBIAN_FRONTEND=noninteractive apt-get install -y \
+        linux-image-shirudo \
+        shirudo-runtime \
+        treeward-agent
+}
+
+print_next_steps() {
+    cat <<'EOF'
+
+Treeward Shirudo packages are installed.
+
+Next steps:
+  1. Reboot into the Shirudo kernel:
+       sudo reboot
+
+  2. Enroll this host with your fleet token and pinned tree signing key:
+       printf '%s\n' '<fleet-token>' | sudo treeward-agent enroll \
+         --token-stdin \
+         --pubkey-sha256 '<tree-pubkey-sha256>' \
+         --env-file /etc/treeward/agent.env
+
+  3. Enable and start the agent:
+       sudo systemctl enable --now treeward-agent
+EOF
 }
 
 main() {
-  check_privileges
-  check_os_and_arch
-  check_tpm
-  check_secure_boot
+    log "Running preflight checks..."
+    check_root
+    check_os
+    check_arch
+    check_systemd
+    check_grub
+    check_secure_boot
+    check_tpm2
+    log "Preflight checks passed (${OS_ID} ${OS_CODENAME}, amd64, TPM 2.0 present, Secure Boot disabled)."
 
-  local release_dir="${TREEWARD_RELEASE_BASE_URL}/${TREEWARD_VERSION}"
-  WORKDIR="$(mktemp -d)"
-  trap '[[ -n "${WORKDIR:-}" ]] && rm -rf "$WORKDIR"' EXIT
-
-  local sums_file="${WORKDIR}/SHA256SUMS"
-  log "fetching checksums from ${release_dir}/SHA256SUMS"
-  download_file "${release_dir}/SHA256SUMS" "$sums_file"
-
-  local ver_tag="$TREEWARD_VERSION"
-  if [[ "$DRY_RUN" -eq 0 && "$ver_tag" == "latest" ]]; then
-    # Resolve concrete version from SHA256SUMS filename: treeward-agent_<ver>_amd64.deb
-    ver_tag="$(awk '/treeward-agent_.*_amd64\.deb$/ {
-      sub(/^.*treeward-agent_/, "", $2);
-      sub(/_amd64\.deb$/, "", $2);
-      print $2;
-      exit
-    }' "$sums_file")"
-    [[ -n "$ver_tag" ]] || die "could not determine package version from SHA256SUMS"
-  fi
-
-  local packages=(
-    "treeward-connector_${ver_tag}_amd64.deb"
-    "treeward-agent_${ver_tag}_amd64.deb"
-  )
-  if [[ "$WITH_KERNEL" -eq 1 ]]; then
-    packages+=("shirudo-kernel_${ver_tag}_amd64.deb")
-  else
-    log "skipping Shirudo kernel package (--skip-kernel)"
-  fi
-
-  local pkg
-  local downloaded=()
-  for pkg in "${packages[@]}"; do
-    local dest="${WORKDIR}/${pkg}"
-    log "downloading ${pkg}"
-    download_file "${release_dir}/${pkg}" "$dest"
-    if [[ "$DRY_RUN" -eq 0 ]]; then
-      sha256_verify "$sums_file" "$dest"
-    else
-      printf '[dry-run] verify SHA-256 for %s against %s\n' "$pkg" "$sums_file"
-    fi
-    downloaded+=("$dest")
-  done
-
-  log "installing packages"
-  if [[ "$DRY_RUN" -eq 1 ]]; then
-    printf '[dry-run] dpkg -i %s\n' "${downloaded[*]}"
-  else
-    if ! dpkg -i "${downloaded[@]}"; then
-      log "resolving package dependencies via apt-get"
-      apt-get update -qq
-      apt-get install -f -y
-    fi
-  fi
-
-  if [[ "$WITH_KERNEL" -eq 1 ]]; then
-    configure_grub_cmdline
-  fi
-
-  if command -v systemctl >/dev/null 2>&1; then
-    run_cmd systemctl daemon-reload
-  fi
-
-  cat <<'EOF'
-
-Treeward packages installed successfully.
-One kernel install. Zero reboots for every CVE after.
-
-Next steps:
-EOF
-  if [[ "$WITH_KERNEL" -eq 1 ]]; then
-    cat <<'EOF'
-  1. Reboot into the Shirudo kernel:
-       sudo reboot
-  2. Enroll this host into your Treeward fleet:
-       sudo treeward-enroll --token <fleet-token>
-EOF
-  else
-    cat <<'EOF'
-  1. Enroll this host into your Treeward fleet:
-       sudo treeward-enroll --token <fleet-token>
-EOF
-  fi
+    configure_apt_and_install
+    print_next_steps
 }
 
 main "$@"

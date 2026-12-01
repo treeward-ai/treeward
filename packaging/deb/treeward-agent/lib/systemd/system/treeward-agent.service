@@ -1,0 +1,19 @@
+[Unit]
+Description=Treeward Host Security Agent
+Documentation=https://treeward.ai
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/treeward/agent.env
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/treeward/agent.env
+ExecStart=/usr/bin/treeward-agent
+Restart=on-failure
+RestartSec=5s
+StateDirectory=treeward
+ConfigurationDirectory=treeward
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target
