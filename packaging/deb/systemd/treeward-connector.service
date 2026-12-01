@@ -1,0 +1,22 @@
+[Unit]
+Description=Treeward Fleet Connector
+Documentation=https://docs.treeward.ai
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/treeward/agent.env
+ExecStart=/usr/bin/treeward-connector
+Restart=always
+RestartSec=3
+StateDirectory=treeward-connector
+StateDirectoryMode=0750
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/treeward-connector
+
+[Install]
+WantedBy=multi-user.target

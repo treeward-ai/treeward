@@ -1,0 +1,19 @@
+[Unit]
+Description=Treeward Node Agent (Shirudo upatch enforcement)
+Documentation=https://docs.treeward.ai
+After=network-online.target treeward-connector.service
+Wants=network-online.target treeward-connector.service
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/treeward/agent.env
+ExecStart=/usr/bin/treeward-agent
+Restart=always
+RestartSec=3
+StateDirectory=treeward-agent
+StateDirectoryMode=0750
+LimitMEMLOCK=infinity
+NoNewPrivileges=false
+
+[Install]
+WantedBy=multi-user.target
